@@ -584,6 +584,43 @@ void TuneCity(City& c) {
   }
 }
 
+// ---- No dark screen after menus ------------------------------------------------------
+// GTA IV adapts exposure like an eye: each frame it moves the adapted
+// brightness a little towards the scene's. Coming back from a menu it can
+// start far off, and the world stays dark for seconds while it catches up.
+// The game snaps exposure at once (instead of adapting) while a counter in
+// its post-processing object is above 0 (0x88D735: it zeroes the adaptation
+// time and counts down a frame), but only sets it at start-up. Here it is
+// kept up for a second after a menu or loading screen closes.
+//
+// Post-processing object: [0x11F5C7C] (allocated at 0x88E060), counter at
+// +0x260. Menu open: b[0x10FC63F] (set 0x7C5BF3). Loading: b[0x18CB06C].
+constexpr uint32_t kPostFx = 0x011F5C7C, kPostFxSnap = 0x260;
+constexpr uint32_t kMenuOpen = 0x010FC63F, kLoading = 0x018CB06C;
+constexpr auto kSnapFor = std::chrono::seconds(1);
+
+struct Exposure {
+  uint8_t menu = 0, loading = 0;
+  Clock::time_point until{};
+};
+
+void SnapExposure(Exposure& e) {
+  const auto now = Clock::now();
+  const uint8_t menu = S8(kMenuOpen), loading = S8(kLoading);
+  if (menu > 1 || loading > 1) return;  // not readable (yet)
+  if ((e.menu && !menu) || (e.loading && !loading)) {
+    e.until = now + kSnapFor;
+    if (spotify_radio::Verbose()) Log("exposure: snapping after the %s\n", e.menu ? "menu" : "loading screen");
+  }
+  e.menu = menu;
+  e.loading = loading;
+  if (now >= e.until || menu || loading) return;
+  const uint32_t pf = S32(kPostFx);
+  uint32_t snap;
+  if (pf && SafeRead32(pf + kPostFxSnap, &snap) && int32_t(snap) < 2)
+    recomp::Wr32(pf + kPostFxSnap, 2);
+}
+
 void WriterLoop() {
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   // Started when the library loads: wait for the game's memory.
@@ -593,6 +630,7 @@ void WriterLoop() {
   std::vector<std::shared_ptr<Stream>> list;
   Toast toast;
   City city;
+  Exposure exposure;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     list.clear();
@@ -608,6 +646,7 @@ void WriterLoop() {
       }
     ShowNowPlaying(toast, playing);
     TuneCity(city);
+    SnapExposure(exposure);
   }
 }
 

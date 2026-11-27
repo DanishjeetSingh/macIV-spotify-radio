@@ -8,6 +8,7 @@ It's played by the game's own radio. The volume slider works, it sounds like it'
 - **GTA's buttons work.** The radio's next/previous track keys skip Spotify.
 - **Now playing.** The song name pops up top-left when it changes.
 - **The city tunes in.** Some NPC cars and about a third of the radios in shops and buildings play Independence FM too. Walk past one and your Spotify plays from it.
+- **Bonus: no dark screen after menus.** GTA IV sometimes comes back from a menu or loading screen too dark and takes seconds to adjust; the mod makes it snap to the right brightness instead.
 
 For GTA IV built with [macIV](https://github.com/tanmayisdumb/macIV) on Apple Silicon.
 
