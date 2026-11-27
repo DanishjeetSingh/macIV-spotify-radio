@@ -65,7 +65,17 @@ constexpr int64_t kLead = kRate * 200 / 1000;     // written this far ahead of t
 constexpr int64_t kSafety = kRate * 30 / 1000;    // and this far behind the capture
 constexpr int64_t kGuard = kRate * 40 / 1000;     // never closer to the cursor than this
 constexpr int64_t kRelock = kRate * 300 / 1000;   // further from live than planned: relock
-constexpr int64_t kMaxPass = kRate * 20 / 1000;   // longest copy per voice per pass
+constexpr int64_t kMaxPass = kRate * 40 / 1000;   // longest copy per voice per pass
+// The writer's pace: every kBusyPass while the station plays, else kIdlePass.
+// kLead - kGuard (160 ms) leaves room for a late wake-up.
+constexpr auto kBusyPass = std::chrono::milliseconds(10), kIdlePass = std::chrono::milliseconds(50);
+
+// The player's vehicle (0x7CD270): player index d[0xF2E0B4] (-1: none), player
+// info [0x1100498 + 4*index], its ped at +0x58C; in a vehicle while
+// b[ped+0x26C] & 4, the vehicle at [ped+0xB40]. In a vehicle, only the
+// vehicle's own radio plays (city and NPC radios wait until you are on foot).
+constexpr uint32_t kPlayerIndex = 0x00F2E0B4, kPlayerInfos = 0x01100498;
+constexpr uint32_t kInfoPed = 0x58C, kPedFlags = 0x26C, kPedVehicle = 0xB40;
 
 // GTAIV.exe 1.0.8.0.
 constexpr uint32_t kReadCallReturn = 0x0078C554;  // after GetNextSample in CWMStreamReader::Read
@@ -143,6 +153,14 @@ bool Readable(gaddr base, uint32_t count, uint32_t size) {
          SafeRead32(base, &v) && SafeRead32(base + uint64_t(count) * size - 4, &v);
 }
 
+// The player is in a vehicle (read safely: peds come and go).
+bool InVehicle() {
+  const uint32_t index = S32(kPlayerIndex);
+  if (index == 0xFFFFFFFFu || index > 31) return false;
+  const uint32_t info = S32(kPlayerInfos + 4 * index), ped = info ? S32(info + kInfoPed) : 0;
+  return ped && (S32(ped + kPedFlags) & 4) && S32(ped + kPedVehicle);
+}
+
 struct Voice {
   gaddr v = 0, src = 0, ring = 0;
   uint32_t index = 0;   // in the pool
@@ -199,6 +217,7 @@ Departed g_departed;
 // A stream started playing: if the track before it closed early just now,
 // the radio's previous/next button was pressed; skip Spotify the same way.
 void Arrived(const Stream& s) {
+  if (!InVehicle()) return;  // a city or NPC radio, not your buttons
   Departed d;
   {
     std::lock_guard<std::mutex> l(SkipMu());
@@ -376,7 +395,7 @@ void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono)
 
   if (s.voices.empty()) {
     if (!s.user_track.load() || now < s.next_lookup) return;
-    s.next_lookup = now + std::chrono::milliseconds(250);
+    s.next_lookup = now + std::chrono::milliseconds(500);
     if (!FindVoices(s)) return;
   }
   Voice& L = s.voices[0];
@@ -482,7 +501,7 @@ void TakeDown(Toast& t) {
   for (size_t i = 1; i <= t.text.size() && i < kHelpChars; i++) recomp::Wr16(kHelpSlot0 + 2 * i, 0);
 }
 
-void ShowNowPlaying(Toast& t, bool playing) {
+void ShowNowPlaying(Toast& t, bool station_playing) {
   const auto now = Clock::now();
   // Ours goes as soon as the game has something to say, or after kToastTime.
   if (t.up && (recomp::Rd16(kHelpSlot1) != 0 || now - t.shown > kToastTime)) TakeDown(t);
@@ -490,6 +509,8 @@ void ShowNowPlaying(Toast& t, bool playing) {
   t.next = now + std::chrono::milliseconds(250);
   uint64_t version;
   const std::string np = spotify_radio::NowPlaying(&version);
+  // Your car radio, not a shop's or an NPC's.
+  const bool playing = station_playing && InVehicle();
   if (!playing) {
     t.on = t.due = false;
     return;
@@ -539,7 +560,7 @@ void Skip(City& c, const char* why) {
 void TuneCity(City& c) {
   const auto now = Clock::now();
   if (now < c.next) return;
-  c.next = now + std::chrono::seconds(3);
+  c.next = now + std::chrono::seconds(5);
   // Read safely: this runs from game start, before all of it is loaded.
   const uint32_t list = S32(kStations), n = S8(kStationCount);
   if (!n || n > 64 || !Readable(list, n, 4)) return Skip(c, "the stations are not loaded yet");
@@ -606,11 +627,13 @@ constexpr auto kSnapFor = std::chrono::seconds(1);
 
 struct Exposure {
   uint8_t menu = 0, loading = 0;
-  Clock::time_point until{};
+  Clock::time_point until{}, next{};
 };
 
 void SnapExposure(Exposure& e) {
   const auto now = Clock::now();
+  if (now < e.next) return;
+  e.next = now + std::chrono::milliseconds(50);
   const uint8_t menu = S8(kMenuOpen), loading = S8(kLoading);
   if (menu > 1 || loading > 1) return;  // not readable (yet)
   if ((e.menu && !menu) || (e.loading && !loading)) {
@@ -627,7 +650,8 @@ void SnapExposure(Exposure& e) {
 }
 
 void WriterLoop() {
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  // Not above the game's own threads: the 160 ms of slack covers a late wake.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
   // Started when the library loads: wait for the game's memory.
   while (!recomp::g_proc || !recomp::g_proc->mem.base())
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -636,8 +660,9 @@ void WriterLoop() {
   Toast toast;
   City city;
   Exposure exposure;
+  bool busy = false;
   for (;;) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::this_thread::sleep_for(busy ? kBusyPass : kIdlePass);
     list.clear();
     {
       std::lock_guard<std::mutex> l(Mu());
@@ -652,6 +677,7 @@ void WriterLoop() {
     ShowNowPlaying(toast, playing);
     TuneCity(city);
     SnapExposure(exposure);
+    busy = playing || !list.empty();
   }
 }
 
