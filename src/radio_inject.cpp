@@ -1,0 +1,417 @@
+// Live Spotify written into the car radio's own playback buffers.
+//
+// How GTA IV plays a user-music track (GTAIV.exe 1.0.8.0; found by static
+// analysis, every address below checked in the disassembly):
+//
+//   CWMStreamReader::Read (0x78C490) pulls samples from the IWMSyncReader
+//   -> the UserTrack's temp buffer (interleaved s16)
+//   -> deinterleaved (0x789630) into one of the stream slot's two blocks
+//      (each ~2.6 s: a 0x800 header, the left plane, the right plane)
+//   -> each channel is played by audVoiceSoft voices (vtable 0xD702A0), each
+//      with its own 0x20000-byte mono s16 ring ([voice+0x138], 1.37 s) filled
+//      half a ring at a time: when the mixer's cursor enters one half, the
+//      half it just left is refilled (0x796E40, 0x796B60)
+//   -> the software mixer reads the ring at the cursor [[voice+0x130]+0x0C]
+//      (bytes; 0x796DF0, 0xC880F0).
+//
+// Audio handed to the reader is heard ~10 s later, but nothing rewrites the
+// part of a ring just ahead of the cursor before the mixer reads it. A writer
+// thread keeps the next kLead of every ring playing the station filled with
+// the newest captured Spotify audio, and the game mixes it like any radio
+// audio (its volume, the car, pause, ducking).
+//
+// Finding the rings: the reader's call site has the UserTrack at [esp+0x24]
+// and the CWMStreamReader in edi; the stream slot ([0x10EE470] array,
+// [0x10EE47C] entries of 0xA0) whose [+0x94] is that UserTrack; the voices in
+// use ([[0x10EE42C]] pool, [[0x10EE42C]+0x28] entries of 0x4F0, a byte each at
+// [[0x10EE42C]+4] with 0x80 set when free) whose vtable is 0xD702A0 and whose
+// [+0x10] is that slot (the car radio uses four: two per channel). A voice's
+// channel: where its wave ([voice+0x14]) points in the slot's block.
+//
+// The game frees a voice's ring when the voice stops (0x796260), on its own
+// threads, without a lock this code could take. So everything is checked
+// before use and the voice again right before each copy; a copy is at most
+// kMaxPass long.
+
+#include "radio_inject.h"
+
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <pthread.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "runtime/runtime.h"
+#include "spotify_tap.h"
+
+namespace radio_inject {
+namespace {
+
+using recomp::gaddr;
+using Clock = std::chrono::steady_clock;
+using spotify_radio::kRate;
+using spotify_radio::Log;
+
+constexpr int64_t kLead = kRate * 200 / 1000;     // written this far ahead of the cursor
+constexpr int64_t kSafety = kRate * 30 / 1000;    // and this far behind the capture
+constexpr int64_t kGuard = kRate * 40 / 1000;     // never closer to the cursor than this
+constexpr int64_t kRelock = kRate * 300 / 1000;   // further from live than planned: relock
+constexpr int64_t kMaxPass = kRate * 20 / 1000;   // longest copy per voice per pass
+
+// GTAIV.exe 1.0.8.0.
+constexpr uint32_t kReadCallReturn = 0x0078C554;  // after GetNextSample in CWMStreamReader::Read
+constexpr uint32_t kSlotArray = 0x010EE470, kSlotCount = 0x010EE47C, kSlotSize = 0xA0;
+constexpr uint32_t kSlotUserTrack = 0x94, kSlotSizeA = 0x0C, kSlotSizeB = 0x10;
+constexpr uint32_t kSlotBlock0 = 0x80, kSlotBlock1 = 0x84;
+constexpr uint32_t kVoicePool = 0x010EE42C, kPoolFlags = 0x04, kPoolCount = 0x28;
+constexpr uint32_t kVoiceSize = 0x4F0, kSoftVoiceVtable = 0x00D702A0;
+constexpr uint32_t kVoiceSlot = 0x10, kVoiceWave = 0x14, kVoiceSource = 0x130, kVoiceRing = 0x138;
+constexpr uint32_t kVoiceHalves = 0x124, kVoiceStartSample = 0x128;
+constexpr uint32_t kSourceLength = 0x08, kSourceCursor = 0x0C, kSourceBuffer = 0x1C;
+
+uint64_t GuestSize() { return recomp::g_proc->mem.size(); }
+
+// Reads guest memory that may be gone (freed heap, a stale pointer): no fault,
+// just false.
+bool SafeRead32(gaddr va, uint32_t* v) {
+  if (va < 0x10000 || va + 4 > GuestSize()) return false;
+  mach_vm_size_t got = 0;
+  return mach_vm_read_overwrite(mach_task_self(),
+                                mach_vm_address_t(recomp::g_proc->mem.base() + va), 4,
+                                mach_vm_address_t(v), &got) == KERN_SUCCESS &&
+         got == 4;
+}
+
+uint32_t S32(gaddr va) {
+  uint32_t v = 0;
+  return SafeRead32(va, &v) ? v : 0;
+}
+
+// `count` entries of `size` bytes at `base`, all readable now. The game's slot
+// array and voice pool are made once and stay: after this check they are read
+// directly.
+bool Readable(gaddr base, uint32_t count, uint32_t size) {
+  uint32_t v;
+  return base >= 0x10000 && count > 0 && base + uint64_t(count) * size <= GuestSize() &&
+         SafeRead32(base, &v) && SafeRead32(base + uint64_t(count) * size - 4, &v);
+}
+
+struct Voice {
+  gaddr v = 0, src = 0, ring = 0;
+  uint32_t index = 0;   // in the pool
+  uint32_t len = 0;     // ring bytes
+  int ch = 0;           // 0 left, 1 right
+  int64_t abs = -1;     // samples played since the voice started, at the cursor
+  uint32_t cursor = 0;  // bytes into the ring
+  int64_t next = 0;     // next sample (absolute) to write
+};
+
+struct Stream {
+  std::string track;
+  // Shared with the game's threads.
+  std::atomic<uint32_t> user_track{0};
+  std::atomic<bool> closed{false}, failed{false}, bad_frame{false};
+  std::atomic<uint64_t> first_read{0}, last_read{0};  // ns
+  // The writer's own.
+  uint32_t slot = 0, flags = 0;
+  std::vector<Voice> voices;  // voices[0] is a left one, the reference
+  bool writing = false, warned = false;
+  int64_t offset = 0, last_abs = -1;
+  Clock::time_point next_lookup{}, moved{}, report{}, unplayed_since{};
+  uint64_t written = 0, late = 0, relocks = 0;
+};
+
+uint64_t NowNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+// Never destroyed: the writer still runs while the process exits.
+std::mutex& Mu() {
+  static auto* m = new std::mutex;
+  return *m;
+}
+std::map<uint32_t, std::shared_ptr<Stream>>& Streams() {
+  static auto* m = new std::map<uint32_t, std::shared_ptr<Stream>>;
+  return *m;
+}
+uint32_t g_next_id = 1;
+
+std::shared_ptr<Stream> Find(uint32_t id) {
+  std::lock_guard<std::mutex> l(Mu());
+  auto it = Streams().find(id);
+  return it == Streams().end() ? nullptr : it->second;
+}
+
+// The channel (0 left, 1 right) a wave pointing at `data` plays: where that
+// is in the slot's current block (0x800 header, left plane, right plane).
+int ChannelOf(uint32_t slot, uint32_t data) {
+  const uint32_t a = recomp::Rd32(slot + kSlotSizeA), b = recomp::Rd32(slot + kSlotSizeB);
+  if (a <= b || (a - b) / 2 <= 0x800) return -1;
+  const uint32_t half = (a - b) / 2, plane = (half - 0x800) / 2;
+  for (uint32_t blk : {recomp::Rd32(slot + kSlotBlock0), recomp::Rd32(slot + kSlotBlock1)})
+    if (blk && data >= blk + 0x800 && data < blk + half) return data - blk - 0x800 < plane ? 0 : 1;
+  return -1;
+}
+
+// The slot playing the stream's UserTrack, and the voices in use playing it.
+bool FindVoices(Stream& s) {
+  const uint32_t user_track = s.user_track.load();
+  const uint32_t slots = recomp::Rd32(kSlotArray), nslots = recomp::Rd32(kSlotCount);
+  if (nslots > 256 || !Readable(slots, nslots, kSlotSize)) return false;
+  s.slot = 0;
+  for (uint32_t i = 0; i < nslots && !s.slot; i++)
+    if (recomp::Rd32(slots + i * kSlotSize + kSlotUserTrack) == user_track)
+      s.slot = slots + i * kSlotSize;
+  if (!s.slot) return false;
+  const uint32_t pool = recomp::Rd32(kVoicePool);
+  if (!Readable(pool, 1, kPoolCount + 4)) return false;
+  const uint32_t base = recomp::Rd32(pool), count = recomp::Rd32(pool + kPoolCount);
+  s.flags = recomp::Rd32(pool + kPoolFlags);
+  if (count > 1024 || !Readable(base, count, kVoiceSize) || !Readable(s.flags & ~3u, (count + 7) / 4, 4))
+    return false;
+  std::vector<Voice> found;
+  for (uint32_t i = 0; i < count; i++) {
+    const gaddr v = base + i * kVoiceSize;
+    if (recomp::Rd32(v) != kSoftVoiceVtable || recomp::Rd32(v + kVoiceSlot) != s.slot ||
+        (recomp::Rd8(s.flags + i) & 0x80))
+      continue;
+    Voice x;
+    x.v = v;
+    x.index = i;
+    x.src = recomp::Rd32(v + kVoiceSource);
+    x.ring = recomp::Rd32(v + kVoiceRing);
+    x.len = S32(x.src + kSourceLength);
+    x.ch = ChannelOf(s.slot, S32(S32(v + kVoiceWave)));
+    uint32_t probe;
+    if (x.ch < 0 || S32(x.src + kSourceBuffer) != x.ring || x.len < 0x1000 || x.len > 0x100000 ||
+        (x.len & 3) || x.ring < 0x10000 || x.ring + uint64_t(x.len) > GuestSize() ||
+        !SafeRead32(x.ring, &probe) || !SafeRead32(x.ring + x.len - 4, &probe))
+      continue;
+    found.push_back(x);
+  }
+  std::stable_sort(found.begin(), found.end(), [](const Voice& a, const Voice& b) { return a.ch < b.ch; });
+  if (found.empty() || found.front().ch != 0 || found.back().ch != 1) return false;
+  s.voices = found;
+  s.writing = false;
+  if (spotify_radio::Verbose())
+    for (const Voice& x : found)
+      Log("radio: %s: voice %u (%s), ring %08llX\n", s.track.c_str(), x.index,
+          x.ch ? "right" : "left", (unsigned long long)x.ring);
+  return true;
+}
+
+// Still in use, playing the same slot from the same ring. Read directly: the
+// voice pool stays.
+bool StillValid(const Stream& s, const Voice& x) {
+  return recomp::Rd32(x.v) == kSoftVoiceVtable && recomp::Rd32(x.v + kVoiceSlot) == s.slot &&
+         recomp::Rd32(x.v + kVoiceRing) == x.ring && recomp::Rd32(x.v + kVoiceSource) == x.src &&
+         !(recomp::Rd8(s.flags + x.index) & 0x80);
+}
+
+// Moves the voice's cursor on, as samples since it started (unwrapped).
+bool Advance(Voice& x) {
+  uint32_t cur;
+  if (!SafeRead32(x.src + kSourceCursor, &cur) || cur >= x.len) return false;
+  cur &= ~1u;
+  if (x.abs < 0) {
+    // The game's own count (0x796DF0): rings refilled, plus the cursor. Just
+    // after the cursor wraps and before the refill counts it, it is a ring short.
+    const uint32_t halves = recomp::Rd32(x.v + kVoiceHalves);
+    int64_t bytes = int64_t(halves >> 1) * x.len + cur;
+    if ((halves & 1) && cur < x.len / 2) bytes += x.len;
+    x.abs = bytes / 2 + int64_t(recomp::Rd32(x.v + kVoiceStartSample));
+  } else {
+    int64_t d = int64_t(cur) - int64_t(x.cursor);
+    if (d < 0) d += x.len;
+    if (d > int64_t(x.len) / 2) {  // missed half a ring: count afresh
+      x.abs = -1;
+      return Advance(x);
+    }
+    x.abs += d / 2;
+  }
+  x.cursor = cur;
+  return true;
+}
+
+// Places a voice relative to the reference one: they play alongside, never
+// half a ring apart.
+bool Align(Voice& x, const Voice& ref) {
+  uint32_t cur;
+  if (!SafeRead32(x.src + kSourceCursor, &cur) || cur >= x.len || x.len != ref.len) return false;
+  cur &= ~1u;
+  int64_t d = int64_t(cur) - int64_t(ref.cursor);
+  if (d >= int64_t(ref.len) / 2) d -= ref.len;
+  if (d < -int64_t(ref.len) / 2) d += ref.len;
+  x.abs = ref.abs + d / 2;
+  x.cursor = cur;
+  x.next = x.abs + kGuard;
+  return true;
+}
+
+// Writes the voice's next stretch, up to kLead ahead of its cursor. False: the
+// voice is gone.
+bool WriteVoice(Stream& s, Voice& x, int64_t w, float gain, std::vector<int16_t>& stereo,
+                std::vector<int16_t>& mono) {
+  if (x.next < x.abs + kGuard) {
+    s.late += uint64_t(x.abs + kGuard - x.next);
+    x.next = x.abs + kGuard;
+  }
+  const int64_t end = std::min({x.abs + kLead, w - 64 - s.offset, x.next + kMaxPass});
+  if (end <= x.next) return true;
+  const int64_t n = end - x.next;
+  stereo.resize(size_t(n) * 2);
+  mono.resize(size_t(n));
+  spotify_radio::ReadAt(x.next + s.offset, stereo.data(), size_t(n));
+  for (int64_t i = 0; i < n; i++) mono[size_t(i)] = spotify_radio::Boost(stereo[size_t(i) * 2 + size_t(x.ch)], gain);
+  if (!StillValid(s, x)) return false;
+  const int64_t ring_samples = x.len / 2;
+  const int64_t at = (int64_t(x.cursor / 2) + (x.next - x.abs)) % ring_samples;
+  const int64_t first = std::min(n, ring_samples - at);
+  int16_t* ring = reinterpret_cast<int16_t*>(recomp::GPtr(x.ring));
+  std::memcpy(ring + at, mono.data(), size_t(first) * 2);
+  if (n > first) std::memcpy(ring, mono.data() + first, size_t(n - first) * 2);
+  x.next += n;
+  if (&x == &s.voices[0]) s.written += uint64_t(n);
+  return true;
+}
+
+void Lost(Stream& s, const char* why) {
+  if (s.writing) Log("radio: %s: %s\n", s.track.c_str(), why);
+  s.voices.clear();
+  s.writing = false;
+}
+
+void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono) {
+  const auto now = Clock::now();
+  // Playing: still being read, past the first fill. Playing and not
+  // written to for 3 s: give the radio the delayed audio instead of silence.
+  const uint64_t ns = NowNs(), first = s.first_read.load(), last = s.last_read.load();
+  const bool playing = first && ns - last < 3'000'000'000ull && ns - first > 4'000'000'000ull;
+  if (s.writing || !playing) s.unplayed_since = {};
+  else if (s.unplayed_since == Clock::time_point{}) s.unplayed_since = now;
+  const bool failed = s.bad_frame.load() ||
+                      (s.unplayed_since != Clock::time_point{} && now - s.unplayed_since > std::chrono::seconds(3));
+  if (failed != s.failed.load()) {
+    s.failed.store(failed);
+    if (failed) Log("radio: %s: cannot write into the radio; it plays Spotify 12 s late\n", s.track.c_str());
+  }
+
+  if (s.voices.empty()) {
+    if (!s.user_track.load() || now < s.next_lookup) return;
+    s.next_lookup = now + std::chrono::milliseconds(250);
+    if (!FindVoices(s)) return;
+  }
+  Voice& L = s.voices[0];
+  if (!StillValid(s, L) || !Advance(L)) return Lost(s, "the radio's voices stopped");
+  for (size_t i = 1; i < s.voices.size(); i++) {
+    Voice& x = s.voices[i];
+    if (!StillValid(s, x) || !(x.abs < 0 ? Align(x, L) : Advance(x)))
+      return Lost(s, "the radio's voices stopped");
+    if (std::llabs(L.abs - x.abs) > kRate / 10) x.abs = -1;  // drifted: align again next pass
+  }
+  if (L.abs != s.last_abs) {
+    s.last_abs = L.abs;
+    s.moved = now;
+  }
+  if (now - s.moved > std::chrono::milliseconds(150)) return;  // paused
+  // Only once Spotify is being captured, or the radio would be fed silence
+  // it cannot make up later.
+  const int64_t w = int64_t(spotify_radio::WritePos());
+  if (!spotify_radio::Capturing() || w < kRate) return;
+  if (!s.writing) {
+    s.offset = w - L.abs - (kLead + kSafety);
+    for (Voice& x : s.voices) x.next = x.abs + kGuard;
+    s.writing = true;
+    s.report = now;
+    Log("radio: %s: playing Spotify live (%zu voices)\n", s.track.c_str(), s.voices.size());
+  }
+  // Away from the planned distance behind live (the game was paused, the
+  // capture stalled or started late): jump back to it.
+  const int64_t lag = w - (L.abs + kLead + s.offset);
+  if (lag < 0 || lag > kSafety + kRelock) {
+    s.offset = w - L.abs - (kLead + kSafety);
+    s.relocks++;
+  }
+  const float gain = spotify_radio::Gain();
+  for (Voice& x : s.voices)
+    if (x.abs >= 0 && !WriteVoice(s, x, w, gain, stereo, mono)) return Lost(s, "the radio's voices stopped");
+  if (spotify_radio::Verbose() && now - s.report > std::chrono::seconds(10)) {
+    s.report = now;
+    Log("radio: %s: %.2f s behind Spotify, wrote %.1f s, %.2f s late, %llu relock(s)\n",
+        s.track.c_str(), double(w - (L.abs + s.offset)) / kRate, double(s.written) / kRate,
+        double(s.late) / kRate, (unsigned long long)s.relocks);
+    s.written = s.late = s.relocks = 0;
+  }
+}
+
+void WriterLoop() {
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  std::vector<int16_t> stereo, mono;
+  std::vector<std::shared_ptr<Stream>> list;
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    list.clear();
+    {
+      std::lock_guard<std::mutex> l(Mu());
+      for (auto& [id, s] : Streams()) list.push_back(s);
+    }
+    for (auto& s : list)
+      if (!s->closed.load()) Update(*s, stereo, mono);
+  }
+}
+
+}  // namespace
+
+uint32_t Open(const char* track) {
+  static std::once_flag once;
+  std::call_once(once, [] { std::thread(WriterLoop).detach(); });
+  auto s = std::make_shared<Stream>();
+  s->track = track;
+  std::lock_guard<std::mutex> l(Mu());
+  const uint32_t id = g_next_id++;
+  Streams()[id] = s;
+  return id;
+}
+
+void Close(uint32_t id) {
+  std::lock_guard<std::mutex> l(Mu());
+  auto it = Streams().find(id);
+  if (it == Streams().end()) return;
+  it->second->closed.store(true);
+  Streams().erase(it);
+}
+
+void NoteRead(uint32_t id, uint32_t caller, uint32_t user_track, uint32_t wm_reader,
+              uint32_t sync_reader) {
+  std::shared_ptr<Stream> s = Find(id);
+  if (!s) return;
+  const uint64_t now = NowNs();
+  s->last_read.store(now);
+  uint64_t zero = 0;
+  s->first_read.compare_exchange_strong(zero, now);
+  if (s->user_track.load() || s->bad_frame.load()) return;
+  // Only the radio's reader, and only if the frame is what the code says: the
+  // UserTrack's first field is the CWMStreamReader, whose [+4] is the
+  // IWMSyncReader being called.
+  if (caller == kReadCallReturn && S32(user_track) == wm_reader && S32(wm_reader + 4) == sync_reader) {
+    s->user_track.store(user_track);
+  } else {
+    s->bad_frame.store(true);
+    Log("radio: %s: unexpected reader call (from %08X; track %08X, reader %08X, %08X)\n",
+        s->track.c_str(), caller, user_track, wm_reader, sync_reader);
+  }
+}
+
+bool Failed(uint32_t id) {
+  std::shared_ptr<Stream> s = Find(id);
+  return !s || s->failed.load();
+}
+
+}  // namespace radio_inject

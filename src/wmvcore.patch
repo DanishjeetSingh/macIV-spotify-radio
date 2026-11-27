@@ -1,0 +1,231 @@
+--- a/wmvcore.cpp	2026-11-27 04:49:42
++++ b/wmvcore.cpp	2026-11-27 04:49:42
+@@ -22,6 +22,8 @@
+ // <ID>_WMV_LOG=1 logs each Open, SetRange and the samples handed out.
+ 
+ #include <algorithm>
++#include <cctype>
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+@@ -29,6 +31,7 @@
+ #include <mutex>
+ #include <string>
+ #include <sys/stat.h>
++#include <thread>
+ #include <vector>
+ 
+ extern "C" {
+@@ -42,7 +45,12 @@
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
++#include "runtime/runtime.h"
+ 
++// The Spotify radio (macIV Spotify Radio mod).
++#include "radio_inject.h"
++#include "spotify_tap.h"
++
+ namespace recomp::hle {
+ namespace {
+ 
+@@ -97,12 +105,36 @@
+ class Decoder {
+  public:
+   ~Decoder() {
++    if (live_playback_) {
++      radio_inject::Close(inject_id_);
++      spotify_radio::RadioClosed();
++    }
+     avcodec_free_context(&ctx_);
+     avformat_close_input(&fmt_);
+     av_packet_free(&pkt_);
+     av_frame_free(&frame_);
+   }
+ 
++  // Spotify Radio: a never-ending track of whatever Spotify is playing. The
++  // car radio's reader (`playback`) feeds the station; any other (the music
++  // scan) gets filler.
++  void OpenLive(bool playback, const std::string& track) {
++    live_ = true;
++    live_playback_ = playback;
++    live_track_ = track;
++    rate_ = spotify_radio::kRate;
++    channels_ = 2;
++    // 30 min: 48 kHz s16 stereo stays far below 2 GB (a 4 h track overflowed
++    // the game's byte counts and was skipped); the station then reopens it.
++    duration_ = int64_t(30) * 60 * 10000000;
++    if (playback) {
++      spotify_radio::StartCapture();
++      spotify_radio::RadioOpened();
++      inject_id_ = radio_inject::Open(track.c_str());
++    }
++  }
++  uint32_t inject_id() const { return inject_id_; }
++
+   bool Open(const std::string& path, std::string* err) {
+     if (avformat_open_input(&fmt_, path.c_str(), nullptr, nullptr) < 0) {
+       *err = "not a format this build reads";
+@@ -140,10 +172,15 @@
+   int rate() const { return rate_; }
+   int channels() const { return channels_; }
+   int64_t duration() const { return duration_; }  // 100 ns
+-  const char* codec_name() const { return ctx_->codec->name; }
++  const char* codec_name() const { return live_ ? "spotify-live" : ctx_->codec->name; }
+ 
+   // Delivers from `time` (100 ns) on.
+   void Seek(int64_t time) {
++    if (live_) {
++      live_pos_ = time * rate_ / 10000000;
++      live_started_ = false;
++      return;
++    }
+     const int64_t target = time * rate_ / 10000000;
+     pending_.clear();
+     pending_at_ = 0;
+@@ -165,6 +202,7 @@
+   // The next block of at most kMaxFrames frames: false at the end. *at is
+   // its first frame's position (frames from the start).
+   bool Next(std::vector<int16_t>* out, int64_t* at) {
++    if (live_) return NextLive(out, at);
+     started_ = true;
+     if (pending_at_ * kChannels >= int64_t(pending_.size()) && !Decode()) return false;
+     const int64_t avail = int64_t(pending_.size()) / kChannels - pending_at_;
+@@ -177,6 +215,67 @@
+   }
+ 
+  private:
++  // Spotify Radio. The radio reads a track ~10 s before it plays it, so live
++  // audio goes straight into its playback buffers (radio_inject.cpp) and what
++  // is read here plays only where that falls behind: silence. If it cannot
++  // (radio_inject::Failed), the radio plays the capture kDelay behind live
++  // instead: blocks of one track share an anchor (the capture frame of track
++  // position 0) so they join up, re-anchored when the game was paused.
++  // A reader that is not the radio's (the music scan) gets music-like noise.
++  static constexpr int64_t kChunk = 1024;
++  static constexpr int kDelaySeconds = 12;
++
++  bool NextLive(std::vector<int16_t>* out, int64_t* at) {
++    if (*at = live_pos_; live_pos_ >= duration_ * rate_ / 10000000) return false;
++    out->assign(size_t(kChunk) * kChannels, 0);
++    live_pos_ += kChunk;
++    if (!live_playback_) {
++      // About -16 dBFS RMS, like mastered music: the scan sets each track's
++      // volume from what it measures.
++      for (int16_t& s : *out) {
++        live_noise_ = live_noise_ * 1664525u + 1013904223u;
++        s = int16_t(int32_t(live_noise_ >> 16) % 18000 - 9000);
++      }
++      return true;
++    }
++    spotify_radio::NoteRadioRead();
++    if (!radio_inject::Failed(inject_id_)) return true;
++    const int64_t pos = *at;
++    const int64_t lag = int64_t(spotify_radio::WritePos()) - (live_base_ + pos);
++    if (!live_started_ || lag > int64_t(kDelaySeconds + 2) * rate_ || lag < kChunk) {
++      // First block, or the game was paused while live went on.
++      live_base_ = Anchor(live_track_, pos, live_started_);
++      live_started_ = true;
++    }
++    // At the live edge, wait for the capture (briefly: a stalled capture must
++    // not hang the radio).
++    const int64_t t = live_base_ + pos;
++    for (int i = 0; i < 40 && int64_t(spotify_radio::WritePos()) < t + kChunk; i++)
++      std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    spotify_radio::ReadAt(t, out->data(), size_t(kChunk));
++    const float gain = spotify_radio::Gain();
++    for (int16_t& s : *out) s = spotify_radio::Boost(s, gain);
++    return true;
++  }
++
++  // The capture frame of `track`'s position 0, kDelay behind live at `pos`:
++  // shared by all blocks of one track (a new track, the radio back after a
++  // while, or `fresh`, gets a new one).
++  int64_t Anchor(const std::string& track, int64_t pos, bool fresh) {
++    static auto* mu = new std::mutex;  // never destroyed: used until exit
++    static auto* anchor_track = new std::string;
++    static int64_t anchor = 0;
++    static std::chrono::steady_clock::time_point last{};
++    std::lock_guard<std::mutex> l(*mu);
++    const auto now = std::chrono::steady_clock::now();
++    if (fresh || track != *anchor_track || now - last > std::chrono::seconds(20)) {
++      anchor = int64_t(spotify_radio::WritePos()) - int64_t(kDelaySeconds) * rate_ - pos;
++      *anchor_track = track;
++    }
++    last = now;
++    return anchor;
++  }
++
+   // Decodes the next frame into pending_ (pending_pos_ its position).
+   bool Decode() {
+     pending_.clear();
+@@ -308,8 +407,44 @@
+   int64_t next_pos_ = 0;  // position of the next decoded frame
+   std::vector<int16_t> pending_;  // decoded, not handed out yet
+   int64_t pending_pos_ = 0, pending_at_ = 0;
++
++  // Spotify Radio.
++  bool live_ = false, live_playback_ = false, live_started_ = false;
++  std::string live_track_;
++  uint32_t inject_id_ = 0;
++  int64_t live_pos_ = 0;   // track position of the next block, frames
++  int64_t live_base_ = 0;  // fallback: capture frame of track position 0
++  uint32_t live_noise_ = 0x9E3779B9u;
+ };
+ 
++// Spotify Radio: who opens a live track. The car radio opens it from
++// UserTrack::Open (0x789960) returning to 0x79A866; the music scan from
++// 0x8D0530 or 0x8D1038 (GTAIV.exe 1.0.8.0). The first of those on the guest
++// stack decides.
++enum class Opener { kRadio, kScan, kUnknown };
++Opener WhoOpens(Ctx& c) {
++  if (!c.thread) return Opener::kUnknown;
++  uint64_t sp = c.esp, hi = c.thread->stack_hi;
++  if (!hi || sp >= hi) return Opener::kUnknown;
++  if (hi - sp > 256 * 1024) sp = hi - 256 * 1024;
++  for (uint64_t a = (sp + 3) & ~uint64_t(3); a + 4 <= hi; a += 4) {
++    switch (Rd32(gaddr(a))) {
++      case 0x0079A866: return Opener::kRadio;
++      case 0x008D0530:
++      case 0x008D1038: return Opener::kScan;
++      default: break;
++    }
++  }
++  return Opener::kUnknown;
++}
++
++// Spotify Radio: "Spotify Live*.mp3" (any case) is the station.
++bool IsSpotifyLive(const std::string& path) {
++  std::string base = path.substr(path.find_last_of("/\\") + 1);
++  for (char& ch : base) ch = char(std::tolower((unsigned char)ch));
++  return base.rfind("spotify live", 0) == 0;
++}
++
+ struct Reader final : com::Tagged<com::TagOf("wmvcore.SyncReader")> {
+   std::mutex mu;
+   std::unique_ptr<Decoder> dec;
+@@ -490,7 +625,10 @@
+   }
+   auto dec = std::make_unique<Decoder>();
+   std::string err;
+-  if (!dec->Open(host, &err)) {
++  if (IsSpotifyLive(guest)) {
++    const bool playback = WhoOpens(c) != Opener::kScan;  // unknown: the radio
++    dec->OpenLive(playback, guest.substr(guest.find_last_of("/\\") + 1));
++  } else if (!dec->Open(host, &err)) {
+     WarnF("wmvcore: Open(%s): %s\n", guest.c_str(), err.c_str());
+     return NS_E_UNRECOGNIZED_STREAM_TYPE;
+   }
+@@ -548,6 +686,11 @@
+   if (!r->dec) return NS_E_INVALID_REQUEST;
+   if (stream != 0 && stream != kStreamNumber) return E_INVALIDARG;
+   if (!r->selected) return NS_E_INVALID_REQUEST;
++  if (const uint32_t id = r->dec->inject_id())
++    // Spotify Radio: CWMStreamReader::Read's frame, the UserTrack at
++    // [esp+0x24] of the call (+4 here for the return address) and the
++    // CWMStreamReader in edi.
++    radio_inject::NoteRead(id, Caller(c), Rd32(c.esp + 4 + 0x24), uint32_t(c.edi), uint32_t(Arg(c, 0)));
+   std::vector<int16_t> pcm;
+   int64_t at = 0;
+   const int rate = r->dec->rate();
