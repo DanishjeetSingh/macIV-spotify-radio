@@ -77,11 +77,18 @@ constexpr uint32_t kVoiceSize = 0x4F0, kSoftVoiceVtable = 0x00D702A0;
 constexpr uint32_t kVoiceSlot = 0x10, kVoiceWave = 0x14, kVoiceSource = 0x130, kVoiceRing = 0x138;
 constexpr uint32_t kVoiceHalves = 0x124, kVoiceStartSample = 0x128;
 constexpr uint32_t kSourceLength = 0x08, kSourceCursor = 0x0C, kSourceBuffer = 0x1C;
-// The help-message box (top left), slot 0's text: UTF-16, 600 characters.
-// The HUD notices new text there each frame and fades it in, cross-fades or
-// out by itself (0x8ABA20 fills it, 0x8AC440 shows it); the game uses it for
-// its own user-music messages ("Quick Scan in progress...").
-constexpr uint32_t kHelpText = 0x00F3902E, kHelpChars = 600;
+// The help-message box (top left), at 0xF38668. It has two message slots of
+// 600 UTF-16 characters, 0x4B8 apart; slot 0 always goes first (0x8AAEC0), and
+// the game's ordinary help (missions, tutorials) waits in slot 1 while slot 0
+// holds anything. The per-frame update (0x8AC440) fades in whatever the active
+// slot holds and fades it out when the slot empties. The flags that would
+// make a message expire by itself are set by the game's own show function
+// (0x8ABA20), so a message written here has to be taken down here.
+constexpr uint32_t kHelpBox = 0x00F38668;
+constexpr uint32_t kHelpSlot0 = kHelpBox + 0x9C6, kHelpSlot1 = kHelpSlot0 + 0x4B8;
+constexpr uint32_t kHelpState = kHelpBox + 0x9A8;  // 0: idle (0x8AC7FD)
+constexpr uint32_t kHelpChars = 600;
+constexpr auto kToastTime = std::chrono::seconds(4);
 
 uint64_t GuestSize() { return recomp::g_proc->mem.size(); }
 
@@ -425,12 +432,34 @@ std::u16string ForHud(const std::string& utf8) {
 struct Toast {
   bool on = false;          // the radio was playing the station last pass
   bool due = false;         // a song waits to be shown
+  bool up = false;          // our text is in slot 0
   uint64_t version = 0;     // Spotify's song when last shown (or given up)
-  Clock::time_point since{}, next{};
+  std::u16string text;      // what we put there
+  Clock::time_point since{}, shown{}, next{};
 };
+
+// Nothing in the box: both slots empty, nothing showing or fading. (The text
+// last shown stays in its buffer after it fades, so that is not a sign.)
+bool HelpIdle() {
+  return recomp::Rd16(kHelpSlot0) == 0 && recomp::Rd16(kHelpSlot1) == 0 &&
+         recomp::Rd32(kHelpState) == 0;
+}
+
+// Takes our text out of slot 0 (if it is still ours): the box fades it out
+// and goes on with whatever the game queued meanwhile.
+void TakeDown(Toast& t) {
+  if (!t.up) return;
+  t.up = false;
+  for (size_t i = 0; i < t.text.size(); i++)
+    if (recomp::Rd16(kHelpSlot0 + 2 * i) != uint16_t(t.text[i])) return;  // the game's now
+  recomp::Wr16(kHelpSlot0, 0);  // first: the slot counts as empty from here
+  for (size_t i = 1; i <= t.text.size() && i < kHelpChars; i++) recomp::Wr16(kHelpSlot0 + 2 * i, 0);
+}
 
 void ShowNowPlaying(Toast& t, bool playing) {
   const auto now = Clock::now();
+  // Ours goes as soon as the game has something to say, or after kToastTime.
+  if (t.up && (recomp::Rd16(kHelpSlot1) != 0 || now - t.shown > kToastTime)) TakeDown(t);
   if (now < t.next) return;
   t.next = now + std::chrono::milliseconds(250);
   uint64_t version;
@@ -445,20 +474,21 @@ void ShowNowPlaying(Toast& t, bool playing) {
     t.version = version;
   }
   t.on = true;
-  if (!t.due || np.empty()) return;
-  // Busy with the game's own help: wait for it a little, then let this song go.
-  uint32_t first;
-  if (!SafeRead32(kHelpText & ~3u, &first) || recomp::Rd16(kHelpText) != 0) {
+  if (!t.due || np.empty() || t.up) return;
+  // Only into an idle box; if it stays busy (a mission), let this song go.
+  if (!HelpIdle()) {
     if (now - t.since > std::chrono::seconds(8)) t.due = false;
     return;
   }
-  const std::u16string text = u"Now playing: " + ForHud(np);
-  const size_t n = std::min<size_t>(text.size(), kHelpChars - 1);
-  // Everything but the first character, then the first: the HUD never sees
+  t.text = u"Now playing: " + ForHud(np);
+  if (t.text.size() >= kHelpChars) t.text.resize(kHelpChars - 1);
+  // Everything but the first character, then the first: the box never sees
   // half a string.
-  for (size_t i = 1; i < n; i++) recomp::Wr16(kHelpText + 2 * i, uint16_t(text[i]));
-  recomp::Wr16(kHelpText + 2 * n, 0);
-  recomp::Wr16(kHelpText, uint16_t(text[0]));
+  for (size_t i = 1; i < t.text.size(); i++) recomp::Wr16(kHelpSlot0 + 2 * i, uint16_t(t.text[i]));
+  recomp::Wr16(kHelpSlot0 + 2 * t.text.size(), 0);
+  recomp::Wr16(kHelpSlot0, uint16_t(t.text[0]));
+  t.up = true;
+  t.shown = now;
   t.due = false;
   if (spotify_radio::Verbose()) Log("radio: showing \"%s\"\n", np.c_str());
 }
