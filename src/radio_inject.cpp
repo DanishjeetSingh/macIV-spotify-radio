@@ -102,7 +102,6 @@ constexpr uint32_t kSetHash = 0x0A, kSetGenre = 0x12;
 // +0x9E (0x8444F9 -> 0x80EBD0). Count at +0x8230, loaded flag at +0x4A551.
 constexpr uint32_t kEmitters = 0x0117C880, kEmitterSize = 0xD0, kEmitterStation = 0x9E;
 constexpr uint32_t kEmitterCount = kEmitters + 0x8230, kEmittersLoaded = kEmitters + 0x4A551;
-constexpr uint32_t kIndependentHash = 0xB75B9928;  // "INDEPENDENT"
 // NPC car radios pick a station of a genre their driver likes (peds.ide, 1-12);
 // Independence FM's genre is 13, which no regular driver lists. 9 is shared
 // only with Liberty Rock, and is one of the commonest tastes.
@@ -526,8 +525,14 @@ void ShowNowPlaying(Toast& t, bool playing) {
 
 struct City {
   bool logged = false;
+  std::string skipped;  // why the last pass did nothing (logged once per reason)
   Clock::time_point next{};
 };
+
+void Skip(City& c, const char* why) {
+  if (c.skipped != why) Log("radio: city radios not tuned yet: %s\n", why);
+  c.skipped = why;
+}
 
 void TuneCity(City& c) {
   const auto now = Clock::now();
@@ -536,7 +541,7 @@ void TuneCity(City& c) {
   // Read safely: this runs from game start, before all of it is loaded.
   if (S8(kUserHidden) != 0) return;  // no user music (or not loaded): the station is off
   const uint32_t list = S32(kStations), n = S8(kStationCount);
-  if (!n || n > 64 || !Readable(list, n, 4)) return;
+  if (!n || n > 64 || !Readable(list, n, 4)) return;  // stations not loaded yet
   uint32_t user = 0;
   std::vector<uint32_t> hashes;  // the other stations' names
   for (uint32_t i = 0; i < n; i++) {
@@ -547,8 +552,9 @@ void TuneCity(City& c) {
     else hashes.push_back(S32(set + kSetHash));
   }
   const uint32_t uset = user ? S32(user + kStSettings) : 0;
-  uint32_t probe;
-  if (!uset || !SafeRead32(uset + kSetHash, &probe) || probe != kIndependentHash) return;
+  uint32_t name;  // the station's name hash, as the city's radios refer to it
+  if (!uset || !SafeRead32(uset + kSetHash, &name) || !name)
+    return Skip(c, "no user-music station among the stations");
   // NPC cars.
   if (S8(uset + kSetGenre) != kCarGenre) *recomp::GPtr(uset + kSetGenre) = kCarGenre;
   if (S32(user + kStGenre) != kCarGenre) recomp::Wr32(user + kStGenre, kCarGenre);
@@ -556,25 +562,25 @@ void TuneCity(City& c) {
   const uint32_t count = S32(kEmitterCount);
   if (S8(kEmittersLoaded) != 1 || !count || count > 160 ||
       !Readable(kEmitters, count, kEmitterSize))
-    return;
+    return Skip(c, "the city's radios are not loaded yet");
   int stations = 0, tuned = 0;
   for (uint32_t i = 0; i < count; i++) {
     const gaddr at = kEmitters + i * kEmitterSize + kEmitterStation;
     const uint32_t h = S32(at);
-    if (h == kIndependentHash) {
+    if (h == name) {
       tuned++;
       stations++;
     } else if (std::find(hashes.begin(), hashes.end(), h) != hashes.end()) {
       if (stations++ % kCityShare == 0) {
-        recomp::Wr32(at, kIndependentHash);
+        recomp::Wr32(at, name);
         tuned++;
       }
     }
   }
   if (!c.logged) {
     c.logged = true;
-    Log("radio: Independence FM is on in the city: %d of %d radios, and NPC cars of genre %d\n",
-        tuned, stations, kCarGenre);
+    Log("radio: Independence FM (%08X) is on in the city: %d of %d radios, and NPC cars of genre %d\n",
+        name, tuned, stations, kCarGenre);
   }
 }
 
