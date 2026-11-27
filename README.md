@@ -4,9 +4,10 @@ Your Spotify, live on Independence FM in GTA IV on Mac.
 
 It's played by the game's own radio. The volume slider works, it sounds like it's coming from the car, and it pauses with the game. Skip a song in Spotify and the radio follows in a quarter of a second.
 
-- **Car-only.** Spotify plays when you're in a car on Independence FM and pauses when you get out.
+- **Plays when you can hear it.** Spotify plays while the station's on near you (your car, an NPC's, a shop's) and pauses when it's out of earshot.
 - **GTA's buttons work.** The radio's next/previous track keys skip Spotify.
 - **Now playing.** The song name pops up top-left when it changes.
+- **The city tunes in.** Some NPC cars and about a third of the radios in shops and buildings play Independence FM too. Walk past one and your Spotify plays from it.
 
 For GTA IV built with [macIV](https://github.com/tanmayisdumb/macIV) on Apple Silicon.
 
