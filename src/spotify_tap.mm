@@ -316,6 +316,78 @@ void SpotifyCommandAsync(const char* verb) {
   if (pid_t pid = SpotifyCommand(verb)) std::thread([pid] { waitpid(pid, nullptr, 0); }).detach();
 }
 
+// ---- What Spotify is playing ---------------------------------------------------------
+// Spotify announces every change of song or state (a distributed notification
+// with the song's name and artist); the first value comes from asking it.
+
+std::mutex g_np_mu;
+std::string g_now_playing;
+uint64_t g_np_version = 0;
+
+void SetNowPlaying(const std::string& np) {
+  std::lock_guard<std::mutex> l(g_np_mu);
+  if (np == g_now_playing) return;
+  g_now_playing = np;
+  g_np_version++;
+  if (Verbose()) Log("Spotify is playing: %s\n", np.empty() ? "(nothing)" : np.c_str());
+}
+
+std::string Describe(NSString* artist, NSString* name) {
+  if (!name.length) return "";
+  if (!artist.length) return name.UTF8String;
+  return std::string(artist.UTF8String) + " - " + name.UTF8String;
+}
+
+void WatchSpotify() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    static NSOperationQueue* queue = [[NSOperationQueue alloc] init];
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserverForName:@"com.spotify.client.PlaybackStateChanged"
+                    object:nil
+                     queue:queue
+                usingBlock:^(NSNotification* n) {
+                  NSDictionary* info = n.userInfo;
+                  NSString* state = info[@"Player State"];
+                  SetNowPlaying([state isEqualToString:@"Stopped"]
+                                    ? std::string()
+                                    : Describe(info[@"Artist"], info[@"Name"]));
+                }];
+  });
+}
+
+// Asks Spotify what it is playing (once, when the radio first comes on).
+void QueryNowPlaying() {
+  std::thread([] {
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    const char* script =
+        "if application \"Spotify\" is running then tell application \"Spotify\" to "
+        "if player state is not stopped then (artist of current track) & \"\\n\" & "
+        "(name of current track)";
+    const char* argv[] = {"/usr/bin/osascript", "-e", script, nullptr};
+    pid_t pid = 0;
+    const bool ok = posix_spawn(&pid, argv[0], &fa, nullptr, const_cast<char**>(argv), environ) == 0;
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    std::string out;
+    char buf[512];
+    for (ssize_t n; ok && (n = read(fds[0], buf, sizeof buf)) > 0;) out.append(buf, size_t(n));
+    close(fds[0]);
+    if (ok) waitpid(pid, nullptr, 0);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    const size_t nl = out.find('\n');
+    if (nl == std::string::npos) return;
+    @autoreleasepool {
+      SetNowPlaying(Describe(@(out.substr(0, nl).c_str()), @(out.substr(nl + 1).c_str())));
+    }
+  }).detach();
+}
+
 void PauseOnExit() {
   std::lock_guard<std::mutex> l(g_follow_mu);
   if (!g_auto_playing) return;
@@ -369,6 +441,13 @@ void FollowLoop() {
       }
     }
     std::lock_guard<std::mutex> l(g_follow_mu);
+    if (on && !was_on) {
+      static bool asked = false;
+      if (!asked && SpotifyRunning()) {
+        asked = true;
+        QueryNowPlaying();
+      }
+    }
     if (on && !g_auto_playing && SpotifyRunning()) {
       g_auto_playing = true;
       SpotifyCommandAsync("play");
@@ -389,6 +468,7 @@ void StartFollowing() {
   static std::once_flag once;
   std::call_once(once, [] {
     RefreshGain();
+    WatchSpotify();
     std::thread(FollowLoop).detach();
     atexit(PauseOnExit);
   });
@@ -446,6 +526,14 @@ void RadioClosed() { g_open.fetch_sub(1); }
 void NoteRadioRead() { g_last_read.store(NowNs(), std::memory_order_relaxed); }
 
 float Gain() { return g_gain.load(std::memory_order_relaxed); }
+
+void SpotifySkip(int direction) { SpotifyCommandAsync(direction < 0 ? "previous track" : "next track"); }
+
+std::string NowPlaying(uint64_t* version) {
+  std::lock_guard<std::mutex> l(g_np_mu);
+  if (version) *version = g_np_version;
+  return g_now_playing;
+}
 
 bool Verbose() {
   static const bool on = [] {

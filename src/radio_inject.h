@@ -9,7 +9,10 @@ namespace radio_inject {
 
 // A car-radio reader started a track: returns its stream id.
 uint32_t Open(const char* track);
-void Close(uint32_t id);
+// The reader is done with it; `ended`: it played to the end. The playing
+// track closing early and another one playing right after is the radio's
+// previous/next track button: Spotify then skips the same way.
+void Close(uint32_t id, bool ended);
 // The game's CWMStreamReader::Read (0x78C490) is fetching a sample of stream
 // `id`: `caller` is the return address, `user_track` the dword at [esp+0x24]
 // of its call (the UserTrack), `wm_reader` its edi (the CWMStreamReader) and

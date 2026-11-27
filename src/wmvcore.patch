@@ -1,5 +1,5 @@
---- a/wmvcore.cpp	2026-11-27 04:49:42
-+++ b/wmvcore.cpp	2026-11-27 04:49:42
+--- a/wmvcore.cpp	2026-11-27 04:55:25
++++ b/wmvcore.cpp	2026-11-27 04:55:25
 @@ -22,6 +22,8 @@
  // <ID>_WMV_LOG=1 logs each Open, SetRange and the samples handed out.
  
@@ -30,12 +30,13 @@
  namespace recomp::hle {
  namespace {
  
-@@ -97,12 +105,36 @@
+@@ -97,12 +105,37 @@
  class Decoder {
   public:
    ~Decoder() {
 +    if (live_playback_) {
-+      radio_inject::Close(inject_id_);
++      // Played to (nearly) the end: the station moving on, not a skip.
++      radio_inject::Close(inject_id_, live_pos_ >= (duration_ / 10000000 - 5) * rate_);
 +      spotify_radio::RadioClosed();
 +    }
      avcodec_free_context(&ctx_);
@@ -67,7 +68,7 @@
    bool Open(const std::string& path, std::string* err) {
      if (avformat_open_input(&fmt_, path.c_str(), nullptr, nullptr) < 0) {
        *err = "not a format this build reads";
-@@ -140,10 +172,15 @@
+@@ -140,10 +173,15 @@
    int rate() const { return rate_; }
    int channels() const { return channels_; }
    int64_t duration() const { return duration_; }  // 100 ns
@@ -84,7 +85,7 @@
      const int64_t target = time * rate_ / 10000000;
      pending_.clear();
      pending_at_ = 0;
-@@ -165,6 +202,7 @@
+@@ -165,6 +203,7 @@
    // The next block of at most kMaxFrames frames: false at the end. *at is
    // its first frame's position (frames from the start).
    bool Next(std::vector<int16_t>* out, int64_t* at) {
@@ -92,7 +93,7 @@
      started_ = true;
      if (pending_at_ * kChannels >= int64_t(pending_.size()) && !Decode()) return false;
      const int64_t avail = int64_t(pending_.size()) / kChannels - pending_at_;
-@@ -177,6 +215,67 @@
+@@ -177,6 +216,67 @@
    }
  
   private:
@@ -160,7 +161,7 @@
    // Decodes the next frame into pending_ (pending_pos_ its position).
    bool Decode() {
      pending_.clear();
-@@ -308,8 +407,44 @@
+@@ -308,8 +408,44 @@
    int64_t next_pos_ = 0;  // position of the next decoded frame
    std::vector<int16_t> pending_;  // decoded, not handed out yet
    int64_t pending_pos_ = 0, pending_at_ = 0;
@@ -205,7 +206,7 @@
  struct Reader final : com::Tagged<com::TagOf("wmvcore.SyncReader")> {
    std::mutex mu;
    std::unique_ptr<Decoder> dec;
-@@ -490,7 +625,10 @@
+@@ -490,7 +626,10 @@
    }
    auto dec = std::make_unique<Decoder>();
    std::string err;
@@ -217,7 +218,7 @@
      WarnF("wmvcore: Open(%s): %s\n", guest.c_str(), err.c_str());
      return NS_E_UNRECOGNIZED_STREAM_TYPE;
    }
-@@ -548,6 +686,11 @@
+@@ -548,6 +687,11 @@
    if (!r->dec) return NS_E_INVALID_REQUEST;
    if (stream != 0 && stream != kStreamNumber) return E_INVALIDARG;
    if (!r->selected) return NS_E_INVALID_REQUEST;

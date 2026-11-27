@@ -77,6 +77,11 @@ constexpr uint32_t kVoiceSize = 0x4F0, kSoftVoiceVtable = 0x00D702A0;
 constexpr uint32_t kVoiceSlot = 0x10, kVoiceWave = 0x14, kVoiceSource = 0x130, kVoiceRing = 0x138;
 constexpr uint32_t kVoiceHalves = 0x124, kVoiceStartSample = 0x128;
 constexpr uint32_t kSourceLength = 0x08, kSourceCursor = 0x0C, kSourceBuffer = 0x1C;
+// The help-message box (top left), slot 0's text: UTF-16, 600 characters.
+// The HUD notices new text there each frame and fades it in, cross-fades or
+// out by itself (0x8ABA20 fills it, 0x8AC440 shows it); the game uses it for
+// its own user-music messages ("Quick Scan in progress...").
+constexpr uint32_t kHelpText = 0x00F3902E, kHelpChars = 600;
 
 uint64_t GuestSize() { return recomp::g_proc->mem.size(); }
 
@@ -117,9 +122,10 @@ struct Voice {
 
 struct Stream {
   std::string track;
+  int number = 0;  // N of "Spotify Live N.mp3"
   // Shared with the game's threads.
   std::atomic<uint32_t> user_track{0};
-  std::atomic<bool> closed{false}, failed{false}, bad_frame{false};
+  std::atomic<bool> closed{false}, failed{false}, bad_frame{false}, playing{false};
   std::atomic<uint64_t> first_read{0}, last_read{0};  // ns
   // The writer's own.
   uint32_t slot = 0, flags = 0;
@@ -142,6 +148,37 @@ std::map<uint32_t, std::shared_ptr<Stream>>& Streams() {
   return *m;
 }
 uint32_t g_next_id = 1;
+
+// The playing track closed early: if another one plays within kSkipWindow,
+// that was a skip.
+constexpr int kTracks = 3;  // Spotify Live 1-3
+constexpr auto kSkipWindow = std::chrono::seconds(3);
+struct Departed {
+  int number = 0;
+  Clock::time_point when{};
+};
+std::mutex& SkipMu() {
+  static auto* m = new std::mutex;
+  return *m;
+}
+Departed g_departed;
+
+// A stream started playing: if the track before it closed early just now,
+// the radio's previous/next button was pressed; skip Spotify the same way.
+void Arrived(const Stream& s) {
+  Departed d;
+  {
+    std::lock_guard<std::mutex> l(SkipMu());
+    d = g_departed;
+    g_departed = {};
+  }
+  if (!d.number || !s.number || d.number == s.number || Clock::now() - d.when > kSkipWindow) return;
+  const int step = ((s.number - d.number) % kTracks + kTracks) % kTracks;
+  const int direction = step == 1 ? +1 : -1;
+  Log("radio: %s track (Spotify Live %d -> %d)\n", direction > 0 ? "next" : "previous", d.number,
+      s.number);
+  spotify_radio::SpotifySkip(direction);
+}
 
 std::shared_ptr<Stream> Find(uint32_t id) {
   std::lock_guard<std::mutex> l(Mu());
@@ -283,9 +320,10 @@ bool WriteVoice(Stream& s, Voice& x, int64_t w, float gain, std::vector<int16_t>
 }
 
 void Lost(Stream& s, const char* why) {
-  if (s.writing) Log("radio: %s: %s\n", s.track.c_str(), why);
+  if (s.writing && spotify_radio::Verbose()) Log("radio: %s: %s\n", s.track.c_str(), why);
   s.voices.clear();
   s.writing = false;
+  s.playing.store(false);
 }
 
 void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono) {
@@ -329,8 +367,10 @@ void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono)
     s.offset = w - L.abs - (kLead + kSafety);
     for (Voice& x : s.voices) x.next = x.abs + kGuard;
     s.writing = true;
+    s.playing.store(true);
     s.report = now;
     Log("radio: %s: playing Spotify live (%zu voices)\n", s.track.c_str(), s.voices.size());
+    Arrived(s);
   }
   // Away from the planned distance behind live (the game was paused, the
   // capture stalled or started late): jump back to it.
@@ -351,10 +391,83 @@ void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono)
   }
 }
 
+// ---- "Now playing" -------------------------------------------------------------------
+// When the radio comes on the station, and whenever Spotify moves to another
+// song while it is on, the song shows in the help box for a few seconds: only
+// when the box is free (never over mission or tutorial help).
+
+// "Artist - Title" as text the game's font can draw: Latin-1, without "~"
+// (GTA's markup).
+std::u16string ForHud(const std::string& utf8) {
+  std::u16string out;
+  bool space = false;
+  for (size_t i = 0; i < utf8.size() && out.size() < 90;) {
+    const unsigned char c = utf8[i];
+    uint32_t cp = c;
+    int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+    if (n > 1) {
+      cp = c & (0xFF >> (n + 1));
+      for (int k = 1; k < n && i + k < utf8.size(); k++) cp = (cp << 6) | (utf8[i + k] & 0x3F);
+    }
+    i += n;
+    const bool keep = (cp >= 0x20 && cp < 0x7F && cp != '~') || (cp >= 0xA0 && cp <= 0xFF);
+    if (!keep || cp == ' ') {
+      space = !out.empty();
+      continue;
+    }
+    if (space) out += u' ';
+    space = false;
+    out += char16_t(cp);
+  }
+  return out;
+}
+
+struct Toast {
+  bool on = false;          // the radio was playing the station last pass
+  bool due = false;         // a song waits to be shown
+  uint64_t version = 0;     // Spotify's song when last shown (or given up)
+  Clock::time_point since{}, next{};
+};
+
+void ShowNowPlaying(Toast& t, bool playing) {
+  const auto now = Clock::now();
+  if (now < t.next) return;
+  t.next = now + std::chrono::milliseconds(250);
+  uint64_t version;
+  const std::string np = spotify_radio::NowPlaying(&version);
+  if (!playing) {
+    t.on = t.due = false;
+    return;
+  }
+  if (!t.on || version != t.version) {
+    if (!t.due) t.since = now;
+    t.due = true;
+    t.version = version;
+  }
+  t.on = true;
+  if (!t.due || np.empty()) return;
+  // Busy with the game's own help: wait for it a little, then let this song go.
+  uint32_t first;
+  if (!SafeRead32(kHelpText & ~3u, &first) || recomp::Rd16(kHelpText) != 0) {
+    if (now - t.since > std::chrono::seconds(8)) t.due = false;
+    return;
+  }
+  const std::u16string text = u"Now playing: " + ForHud(np);
+  const size_t n = std::min<size_t>(text.size(), kHelpChars - 1);
+  // Everything but the first character, then the first: the HUD never sees
+  // half a string.
+  for (size_t i = 1; i < n; i++) recomp::Wr16(kHelpText + 2 * i, uint16_t(text[i]));
+  recomp::Wr16(kHelpText + 2 * n, 0);
+  recomp::Wr16(kHelpText, uint16_t(text[0]));
+  t.due = false;
+  if (spotify_radio::Verbose()) Log("radio: showing \"%s\"\n", np.c_str());
+}
+
 void WriterLoop() {
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   std::vector<int16_t> stereo, mono;
   std::vector<std::shared_ptr<Stream>> list;
+  Toast toast;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     list.clear();
@@ -362,8 +475,13 @@ void WriterLoop() {
       std::lock_guard<std::mutex> l(Mu());
       for (auto& [id, s] : Streams()) list.push_back(s);
     }
+    bool playing = false;
     for (auto& s : list)
-      if (!s->closed.load()) Update(*s, stereo, mono);
+      if (!s->closed.load()) {
+        Update(*s, stereo, mono);
+        playing = playing || s->writing;
+      }
+    ShowNowPlaying(toast, playing);
   }
 }
 
@@ -374,18 +492,32 @@ uint32_t Open(const char* track) {
   std::call_once(once, [] { std::thread(WriterLoop).detach(); });
   auto s = std::make_shared<Stream>();
   s->track = track;
+  // "Spotify Live N.mp3" (any case): the first digit is N.
+  for (const char* p = track; *p; p++)
+    if (*p >= '1' && *p <= '9') {
+      s->number = *p - '0';
+      break;
+    }
   std::lock_guard<std::mutex> l(Mu());
   const uint32_t id = g_next_id++;
   Streams()[id] = s;
   return id;
 }
 
-void Close(uint32_t id) {
-  std::lock_guard<std::mutex> l(Mu());
-  auto it = Streams().find(id);
-  if (it == Streams().end()) return;
-  it->second->closed.store(true);
-  Streams().erase(it);
+void Close(uint32_t id, bool ended) {
+  std::shared_ptr<Stream> s;
+  {
+    std::lock_guard<std::mutex> l(Mu());
+    auto it = Streams().find(id);
+    if (it == Streams().end()) return;
+    s = it->second;
+    s->closed.store(true);
+    Streams().erase(it);
+  }
+  if (s->playing.load() && !ended) {
+    std::lock_guard<std::mutex> l(SkipMu());
+    g_departed = {s->number, Clock::now()};
+  }
 }
 
 void NoteRead(uint32_t id, uint32_t caller, uint32_t user_track, uint32_t wm_reader,

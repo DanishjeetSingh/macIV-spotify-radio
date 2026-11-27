@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace spotify_radio {
 
@@ -31,6 +32,14 @@ size_t ReadAt(int64_t pos, int16_t* out, size_t frames);
 void RadioOpened();
 void RadioClosed();
 void NoteRadioRead();
+
+// Spotify's previous (-1) or next (+1) song: the radio's own previous/next
+// track buttons.
+void SpotifySkip(int direction);
+// What Spotify is playing, "Artist - Title" (empty if nothing), and a number
+// that changes whenever it does. Kept up to date from Spotify's own
+// announcements while the game runs.
+std::string NowPlaying(uint64_t* version = nullptr);
 
 // The "SpotifyRadioGainDb" setting as a factor (+4 dB if unset, -12 to +12),
 // refreshed every 2 s off the game's threads.
