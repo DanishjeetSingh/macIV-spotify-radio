@@ -90,12 +90,14 @@ constexpr uint32_t kHelpState = kHelpBox + 0x9A8;  // 0: idle (0x8AC7FD)
 constexpr uint32_t kHelpChars = 600;
 constexpr auto kToastTime = std::chrono::seconds(4);
 
-// Radio stations: [[0x112E068]] array of b[0x112DFD6] audRadioStation*. The
-// user station (Independence FM) has b[+0x1930] = 1; b[0xF2E1A0] set: it is
-// hidden (no user music). A station's settings (from game.dat16) at [+0x17D0]:
-// name hash at +0x0A, genre at +0x12, copied to d[station+0x1904] (0x7D71DC).
-constexpr uint32_t kStations = 0x0112E068, kStationCount = 0x0112DFD6, kUserHidden = 0x00F2E1A0;
-constexpr uint32_t kStSettings = 0x17D0, kStGenre = 0x1904, kStUser = 0x1930;
+// Radio stations: [[0x112E068]] array of b[0x112DFD6] audRadioStation*, each
+// with its index at b[+0x1918]. The user station (Independence FM) has
+// b[+0x1930] = 1. b[0xF2E1A0] set (at start; a script native clears it,
+// 0x84CDE0 -> 0x7D5A50): the last station is locked, and only count - 1 can be
+// tuned (0x7D6BF0). A station's settings (from game.dat16) at [+0x17D0]: name
+// hash at +0x0A, genre at +0x12, copied to d[station+0x1904] (0x7D71DC).
+constexpr uint32_t kStations = 0x0112E068, kStationCount = 0x0112DFD6, kLastLocked = 0x00F2E1A0;
+constexpr uint32_t kStSettings = 0x17D0, kStGenre = 0x1904, kStIndex = 0x1918, kStUser = 0x1930;
 constexpr uint32_t kSetHash = 0x0A, kSetGenre = 0x12;
 // The city's radios (shops, buildings): game.dat16's ambient emitters, copied
 // to 0x117C880 + i*0xD0; each requests the station whose name hash is at
@@ -539,9 +541,8 @@ void TuneCity(City& c) {
   if (now < c.next) return;
   c.next = now + std::chrono::seconds(3);
   // Read safely: this runs from game start, before all of it is loaded.
-  if (S8(kUserHidden) != 0) return;  // no user music (or not loaded): the station is off
   const uint32_t list = S32(kStations), n = S8(kStationCount);
-  if (!n || n > 64 || !Readable(list, n, 4)) return;  // stations not loaded yet
+  if (!n || n > 64 || !Readable(list, n, 4)) return Skip(c, "the stations are not loaded yet");
   uint32_t user = 0;
   std::vector<uint32_t> hashes;  // the other stations' names
   for (uint32_t i = 0; i < n; i++) {
@@ -555,6 +556,10 @@ void TuneCity(City& c) {
   uint32_t name;  // the station's name hash, as the city's radios refer to it
   if (!uset || !SafeRead32(uset + kSetHash, &name) || !name)
     return Skip(c, "no user-music station among the stations");
+  // It has to be one of the stations that can be tuned.
+  const uint8_t locked = S8(kLastLocked);
+  if (S8(user + kStIndex) >= n - (locked == 1 ? 1 : 0))
+    return Skip(c, "the user-music station cannot be tuned yet");
   // NPC cars.
   if (S8(uset + kSetGenre) != kCarGenre) *recomp::GPtr(uset + kSetGenre) = kCarGenre;
   if (S32(user + kStGenre) != kCarGenre) recomp::Wr32(user + kStGenre, kCarGenre);
