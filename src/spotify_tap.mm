@@ -302,9 +302,10 @@ bool SpotifyRunning() {
 }
 
 pid_t SpotifyCommand(const char* verb) {
-  char script[160];
+  char script[256];
   snprintf(script, sizeof script,
-           "if application \"Spotify\" is running then tell application \"Spotify\" to %s", verb);
+           "if application \"Spotify\" is running then\ntell application \"Spotify\"\n%s\nend tell\nend if",
+           verb);
   const char* argv[] = {"/usr/bin/osascript", "-e", script, nullptr};
   pid_t pid = 0;
   if (posix_spawn(&pid, argv[0], nullptr, nullptr, const_cast<char**>(argv), environ) != 0) return 0;
@@ -401,7 +402,7 @@ void PauseOnExit() {
 
 void FollowLoop() {
   using Clock = std::chrono::steady_clock;
-  bool was_on = false;
+  bool was_on = false, logged_off = true;
   Clock::time_point off_since{}, next_tick{}, next_retry{}, next_capture_check{};
   int retries = 0;
   for (;;) {
@@ -452,9 +453,14 @@ void FollowLoop() {
       g_auto_playing = true;
       SpotifyCommandAsync("play");
     }
-    if (on != was_on) {
-      Log("radio %s\n", on ? "on" : g_open.load() > 0 ? "off (game paused?)" : "off");
-      if (!on) off_since = now;
+    if (!on && was_on) off_since = now;
+    const bool settled_off = !on && now - off_since > std::chrono::seconds(1);
+    if (on && logged_off) {
+      Log("radio on\n");
+      logged_off = false;
+    } else if (settled_off && !logged_off) {
+      Log("radio %s\n", g_open.load() > 0 ? "off (game paused?)" : "off");
+      logged_off = true;
     }
     if (!on && g_auto_playing && now - off_since > kPauseAfter) {
       g_auto_playing = false;
@@ -527,7 +533,11 @@ void NoteRadioRead() { g_last_read.store(NowNs(), std::memory_order_relaxed); }
 
 float Gain() { return g_gain.load(std::memory_order_relaxed); }
 
-void SpotifySkip(int direction) { SpotifyCommandAsync(direction < 0 ? "previous track" : "next track"); }
+// Spotify's "previous track" past the first few seconds of a song restarts it;
+// from position 0 it goes back a song, like the radio's button.
+void SpotifySkip(int direction) {
+  SpotifyCommandAsync(direction < 0 ? "set player position to 0\nprevious track" : "next track");
+}
 
 std::string NowPlaying(uint64_t* version) {
   std::lock_guard<std::mutex> l(g_np_mu);
