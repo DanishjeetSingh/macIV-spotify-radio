@@ -12,14 +12,14 @@ An opt-in mod for [macIV](https://github.com/tanmayisdumb/macIV), the native App
 ## Requirements
 
 - GTA IV built with macIV (GTAIV.exe **1.0.8.0**, Liberty Pro Max **v0.4.1-beta**)
-- Apple Silicon Mac, macOS 14.2 or later (tested on macOS 26)
+- Apple Silicon Mac, macOS 14.2 or later (tested on an M1, macOS 27)
 - The Spotify desktop app
 - Xcode Command Line Tools (`xcode-select --install`)
 
 ## Install
 
 ```bash
-git clone https://github.com/<you>/macIV-spotify-radio
+git clone https://github.com/DanishjeetSingh/macIV-spotify-radio
 cd macIV-spotify-radio
 ./install.sh
 ```
@@ -69,3 +69,7 @@ Everything stays on your Mac: no network access, no accounts. The log is at `~/L
 
 - [macIV](https://github.com/tanmayisdumb/macIV) by tanmayisdumb
 - [Liberty Pro Max](https://github.com/Awis13/liberty-pro-max) by Awis13: the recompiler and runtime this builds on. The mod ships its changes to the runtime's `wmvcore.cpp` as a patch, applied at install time to the kit you download.
+
+## License
+
+MIT, for this mod's code (see [LICENSE](LICENSE)). `src/wmvcore.patch` changes Liberty Pro Max's `wmvcore.cpp`, which belongs to its author; the patch is applied to the copy in the kit you download and the original is not redistributed here.
