@@ -2,3 +2,7 @@
 *.o
 *.dylib
 *.mp3
+tools/client_test
+tools/client_test.dSYM/
+tools/overlay_preview
+tools/overlay_preview.dSYM/

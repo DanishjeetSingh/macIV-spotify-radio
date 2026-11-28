@@ -1,10 +1,11 @@
-// Spotify's audio, captured through a Core Audio process tap (macOS 14.2+;
-// by bundle ID on macOS 26+). The tapped audio is muted on the speakers while
+// The Soloist player's audio (soloist.mm), captured through a Core Audio
+// process tap (macOS 14.2+). The tapped audio is muted on the speakers while
 // the tap runs, and resampled to 48 kHz s16 stereo into a 60 s ring that the
 // radio (radio_inject.cpp, and the reader's fallback) reads from.
 //
-// Also here: whether the car radio is on the station, Spotify following it
-// (play/pause over AppleScript), the gain setting, and the log.
+// Also here: whether the car radio is on the station, the player following it
+// (play/pause), what it plays for the "now playing" popup, the gain setting,
+// and the log.
 
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -13,9 +14,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
 
-#include <spawn.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,16 +28,13 @@
 #include <thread>
 #include <vector>
 
+#include "soloist.h"
 #include "spotify_tap.h"
-
-extern char** environ;
 
 namespace spotify_radio {
 namespace {
 
 constexpr size_t kRingFrames = kRate * 60;  // the last 60 s of Spotify
-
-NSArray<NSString*>* SpotifyBundleIDs() { return @[ @"com.spotify.client", @"com.spotify.client.helper" ]; }
 
 struct State {
   std::mutex mu;  // guards everything but `published`
@@ -47,7 +43,7 @@ struct State {
   AudioObjectID agg = kAudioObjectUnknown;
   AudioDeviceIOProcID proc = nullptr;
   double in_rate = kRate;
-  std::vector<AudioObjectID> procs;  // tapped processes (before macOS 26)
+  std::vector<AudioObjectID> procs;  // the tapped process (the player)
 
   // Frame t of the capture lives at ring[t % kRingFrames]; `written` is the
   // next t, `published` the same as of the last capture callback (read
@@ -107,25 +103,19 @@ OSStatus GetProp(AudioObjectID obj, AudioObjectPropertySelector sel, UInt32 size
   return AudioObjectGetPropertyData(obj, &a, 0, nullptr, &size, out);
 }
 
-// Spotify's audio processes (before macOS 26, taps name processes, not apps).
-std::vector<AudioObjectID> SpotifyProcesses() {
+// The player's audio process object (none while it is not running).
+std::vector<AudioObjectID> PlayerProcesses() {
   std::vector<AudioObjectID> out;
-  AudioObjectPropertyAddress a = {kAudioHardwarePropertyProcessObjectList,
+  const pid_t pid = soloist::Pid();
+  if (pid <= 0) return out;
+  AudioObjectPropertyAddress a = {kAudioHardwarePropertyTranslatePIDToProcessObject,
                                   kAudioObjectPropertyScopeGlobal,
                                   kAudioObjectPropertyElementMain};
-  UInt32 size = 0;
-  if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, nullptr, &size) != noErr)
-    return out;
-  std::vector<AudioObjectID> ids(size / sizeof(AudioObjectID));
-  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, nullptr, &size, ids.data()) != noErr)
-    return out;
-  for (AudioObjectID id : ids) {
-    CFStringRef bid = nullptr;
-    if (GetProp(id, kAudioProcessPropertyBundleID, sizeof bid, &bid) == noErr && bid) {
-      if ([(__bridge NSString*)bid hasPrefix:@"com.spotify.client"]) out.push_back(id);
-      CFRelease(bid);
-    }
-  }
+  AudioObjectID obj = kAudioObjectUnknown;
+  UInt32 size = sizeof obj;
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof pid, &pid, &size, &obj) == noErr &&
+      obj != kAudioObjectUnknown)
+    out.push_back(obj);
   return out;
 }
 
@@ -159,21 +149,14 @@ void Fail(const std::string& why) {
 
 bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
   @autoreleasepool {
-    CATapDescription* desc = [[CATapDescription alloc] initStereoMixdownOfProcesses:@[]];
-    if ([desc respondsToSelector:@selector(setBundleIDs:)]) {
-      // macOS 26+: by app, so it follows Spotify across restarts.
-      [desc setValue:SpotifyBundleIDs() forKey:@"bundleIDs"];
-      s.procs.clear();
-    } else {
-      s.procs = SpotifyProcesses();
-      if (s.procs.empty()) {
-        Fail("Spotify is not running; the radio plays it once it is");
-        return false;
-      }
-      NSMutableArray* ids = [NSMutableArray array];
-      for (AudioObjectID id : s.procs) [ids addObject:@(id)];
-      desc = [[CATapDescription alloc] initStereoMixdownOfProcesses:ids];
+    s.procs = PlayerProcesses();
+    if (s.procs.empty()) {
+      Fail("the Soloist player is not running yet; the radio plays it once it is");
+      return false;
     }
+    NSMutableArray* ids = [NSMutableArray array];
+    for (AudioObjectID id : s.procs) [ids addObject:@(id)];
+    CATapDescription* desc = [[CATapDescription alloc] initStereoMixdownOfProcesses:ids];
     desc.name = @"GTA IV Spotify Radio";
     desc.UUID = [NSUUID UUID];
     desc.privateTap = YES;
@@ -182,7 +165,7 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
     OSStatus err = AudioHardwareCreateProcessTap(desc, &s.tap);
     if (err != noErr) {
       s.tap = kAudioObjectUnknown;
-      Fail("cannot capture Spotify (" + std::to_string(err) +
+      Fail("cannot capture the player (" + std::to_string(err) +
            "): allow Grand Theft Auto IV to record audio in System Settings > Privacy & "
            "Security");
       return false;
@@ -191,7 +174,7 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
     if (GetProp(s.tap, kAudioTapPropertyFormat, sizeof fmt, &fmt) != noErr || fmt.mSampleRate <= 0 ||
         !(fmt.mFormatFlags & kAudioFormatFlagIsFloat)) {
       StopLocked(s);
-      Fail("cannot capture Spotify: unexpected audio format");
+      Fail("cannot capture the player: unexpected audio format");
       return false;
     }
     s.in_rate = fmt.mSampleRate;
@@ -211,7 +194,7 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
     if (err != noErr) {
       s.agg = kAudioObjectUnknown;
       StopLocked(s);
-      Fail("cannot capture Spotify: no capture device (" + std::to_string(err) + ")");
+      Fail("cannot capture the player: no capture device (" + std::to_string(err) + ")");
       return false;
     }
     const bool non_interleaved = fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved;
@@ -245,12 +228,15 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
         });
     if (err != noErr || (err = AudioDeviceStart(s.agg, s.proc)) != noErr) {
       StopLocked(s);
-      Fail("cannot capture Spotify: the capture does not start (" + std::to_string(err) + ")");
+      Fail("cannot capture the player: the capture does not start (" + std::to_string(err) + ")");
       return false;
     }
     s.running = true;
     g_last_failure.clear();
-    Log("capturing Spotify (%.0f Hz)\n", s.in_rate);
+    Log("capturing the player (%.0f Hz)\n", s.in_rate);
+    // The player starts silent (soloist.mm); now that its audio is held here
+    // and muted on the speakers, it can play at full volume.
+    soloist::SetVolume(100);
     return true;
   }
 }
@@ -285,125 +271,38 @@ bool RadioOn() {
   return t && NowNs() - t < kIdleNs;
 }
 
-// ---- Spotify follows the radio -----------------------------------------------------
-// Radio on: Spotify plays (one "play" each time the radio comes on, so pausing
-// Spotify by hand in the car sticks). Radio off for kPauseAfter: Spotify
+// ---- The player follows the radio ----------------------------------------------------
+// Radio on: the player plays (one "play" each time the radio comes on, so
+// pausing it by hand in the car sticks). Radio off for kPauseAfter: it
 // pauses, so it does not play on unheard while you are out of the car.
 
 constexpr auto kPauseAfter = std::chrono::seconds(10);
-std::mutex g_follow_mu;
-bool g_auto_playing = false;
+std::atomic<bool> g_hold{false};
 
-bool SpotifyRunning() {
-  @autoreleasepool {
-    return [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.spotify.client"]
-               .count > 0;
-  }
-}
-
-pid_t SpotifyCommand(const char* verb) {
-  char script[256];
-  snprintf(script, sizeof script,
-           "if application \"Spotify\" is running then\ntell application \"Spotify\"\n%s\nend tell\nend if",
-           verb);
-  const char* argv[] = {"/usr/bin/osascript", "-e", script, nullptr};
-  pid_t pid = 0;
-  if (posix_spawn(&pid, argv[0], nullptr, nullptr, const_cast<char**>(argv), environ) != 0) return 0;
-  Log("Spotify: %s\n", verb);
-  return pid;
-}
-
-void SpotifyCommandAsync(const char* verb) {
-  if (pid_t pid = SpotifyCommand(verb)) std::thread([pid] { waitpid(pid, nullptr, 0); }).detach();
-}
-
-// ---- What Spotify is playing ---------------------------------------------------------
-// Spotify announces every change of song or state (a distributed notification
-// with the song's name and artist); the first value comes from asking it.
+// ---- What the player is playing -----------------------------------------------------
 
 std::mutex g_np_mu;
-std::string g_now_playing;
+std::string g_now_playing, g_np_uri;
 uint64_t g_np_version = 0;
 
-void SetNowPlaying(const std::string& np) {
+void TrackNowPlaying() {
+  const soloist::State st = soloist::Get();
+  std::string np;
+  if (!st.track.title.empty() && st.status != "idle")
+    np = st.track.artist.empty() ? st.track.title : st.track.artist + " - " + st.track.title;
   std::lock_guard<std::mutex> l(g_np_mu);
-  if (np == g_now_playing) return;
+  if (np == g_now_playing && st.track.uri == g_np_uri) return;
   g_now_playing = np;
+  g_np_uri = st.track.uri;
   g_np_version++;
-  if (Verbose()) Log("Spotify is playing: %s\n", np.empty() ? "(nothing)" : np.c_str());
-}
-
-std::string Describe(NSString* artist, NSString* name) {
-  if (!name.length) return "";
-  if (!artist.length) return name.UTF8String;
-  return std::string(artist.UTF8String) + " - " + name.UTF8String;
-}
-
-void WatchSpotify() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    static NSOperationQueue* queue = [[NSOperationQueue alloc] init];
-    [[NSDistributedNotificationCenter defaultCenter]
-        addObserverForName:@"com.spotify.client.PlaybackStateChanged"
-                    object:nil
-                     queue:queue
-                usingBlock:^(NSNotification* n) {
-                  NSDictionary* info = n.userInfo;
-                  NSString* state = info[@"Player State"];
-                  SetNowPlaying([state isEqualToString:@"Stopped"]
-                                    ? std::string()
-                                    : Describe(info[@"Artist"], info[@"Name"]));
-                }];
-  });
-}
-
-// Asks Spotify what it is playing (once, when the radio first comes on).
-void QueryNowPlaying() {
-  std::thread([] {
-    int fds[2];
-    if (pipe(fds) != 0) return;
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&fa, fds[0]);
-    const char* script =
-        "if application \"Spotify\" is running then tell application \"Spotify\" to "
-        "if player state is not stopped then (artist of current track) & \"\\n\" & "
-        "(name of current track)";
-    const char* argv[] = {"/usr/bin/osascript", "-e", script, nullptr};
-    pid_t pid = 0;
-    const bool ok = posix_spawn(&pid, argv[0], &fa, nullptr, const_cast<char**>(argv), environ) == 0;
-    posix_spawn_file_actions_destroy(&fa);
-    close(fds[1]);
-    std::string out;
-    char buf[512];
-    for (ssize_t n; ok && (n = read(fds[0], buf, sizeof buf)) > 0;) out.append(buf, size_t(n));
-    close(fds[0]);
-    if (ok) waitpid(pid, nullptr, 0);
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-    const size_t nl = out.find('\n');
-    if (nl == std::string::npos) return;
-    @autoreleasepool {
-      SetNowPlaying(Describe(@(out.substr(0, nl).c_str()), @(out.substr(nl + 1).c_str())));
-    }
-  }).detach();
-}
-
-void PauseOnExit() {
-  std::lock_guard<std::mutex> l(g_follow_mu);
-  if (!g_auto_playing) return;
-  g_auto_playing = false;
-  // The tap goes with the process: pause Spotify so it does not suddenly play
-  // on the speakers. Waits at most 1 s, so quitting never hangs on it.
-  if (pid_t pid = SpotifyCommand("pause")) {
-    for (int i = 0; i < 20 && waitpid(pid, nullptr, WNOHANG) == 0; i++) usleep(50000);
-  }
+  if (Verbose()) Log("playing: %s\n", np.empty() ? "(nothing)" : np.c_str());
 }
 
 void FollowLoop() {
   using Clock = std::chrono::steady_clock;
   bool was_on = false, logged_off = true;
-  Clock::time_point off_since{}, next_tick{}, next_retry{}, next_capture_check{};
+  Clock::time_point off_since = Clock::now(), unheard_since{}, next_tick{}, next_retry{},
+                    next_capture_check{};
   int retries = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -413,46 +312,43 @@ void FollowLoop() {
       next_tick = now + std::chrono::seconds(2);
       RefreshGain();
     }
+    TrackNowPlaying();
     if (g_want_capture.load() && now >= next_capture_check) {
-      next_capture_check = now + std::chrono::seconds(2);
       State& s = S();
       std::lock_guard<std::mutex> l(s.mu);
+      // Up: a check a second. Waiting for the player's audio: ten a second.
+      next_capture_check = now + std::chrono::milliseconds(s.running ? 1000 : 100);
       if (@available(macOS 14.2, *)) {
-       if (s.running) {
-        // Rebuild the tap if Spotify's output changed rate, or (before macOS
-        // 26) Spotify was restarted.
-        AudioStreamBasicDescription fmt = {};
-        const bool rate_changed = GetProp(s.tap, kAudioTapPropertyFormat, sizeof fmt, &fmt) == noErr &&
-                                  fmt.mSampleRate > 0 && fmt.mSampleRate != s.in_rate;
-        const bool procs_changed = !s.procs.empty() && SpotifyProcesses() != s.procs;
-        if (rate_changed || procs_changed) {
-          Log("Spotify's audio changed (%s); capturing it again\n",
-              rate_changed ? "sample rate" : "restarted");
-          StopLocked(s);
-          StartLocked(s);
+        if (s.running) {
+          // Rebuild the tap if the player's output changed rate, or the
+          // player was restarted (a new process).
+          AudioStreamBasicDescription fmt = {};
+          const bool rate_changed = GetProp(s.tap, kAudioTapPropertyFormat, sizeof fmt, &fmt) == noErr &&
+                                    fmt.mSampleRate > 0 && fmt.mSampleRate != s.in_rate;
+          const bool procs_changed = PlayerProcesses() != s.procs;
+          if (rate_changed || procs_changed) {
+            Log("the player's audio changed (%s); capturing it again\n",
+                rate_changed ? "sample rate" : "restarted");
+            StopLocked(s);
+            StartLocked(s);
+          }
+        } else if (now >= next_retry) {
+          // Not capturing yet (the player is starting, no permission yet):
+          // try, then retry less and less often.
+          if (!StartLocked(s)) {
+            // No audio from the player yet: look again soon (cheap). Other
+            // failures (permission): less and less often.
+            const bool waiting = PlayerProcesses().empty();
+            retries = waiting ? 0 : std::min(retries + 1, 4);
+            next_retry = now + std::chrono::milliseconds(waiting ? 100 : 250 << retries);
+          } else {
+            retries = 0;
+          }
         }
-       } else if (now >= next_retry) {
-        // Not capturing yet (no permission yet, Spotify not open): try, then
-        // retry less and less often.
-        if (!StartLocked(s)) {
-          retries = std::min(retries + 1, 5);
-          next_retry = now + std::chrono::seconds(1 << retries);
-        }
-       }
       }
     }
-    std::lock_guard<std::mutex> l(g_follow_mu);
-    if (on && !was_on) {
-      static bool asked = false;
-      if (!asked && SpotifyRunning()) {
-        asked = true;
-        QueryNowPlaying();
-      }
-    }
-    if (on && !g_auto_playing && SpotifyRunning()) {
-      g_auto_playing = true;
-      SpotifyCommandAsync("play");
-    }
+    const soloist::State st = soloist::Get();
+    if (on && !was_on && st.logged_in) soloist::Play();
     if (!on && was_on) off_since = now;
     const bool settled_off = !on && now - off_since > std::chrono::seconds(1);
     if (on && logged_off) {
@@ -462,9 +358,14 @@ void FollowLoop() {
       Log("radio %s\n", g_open.load() > 0 ? "off (game paused?)" : "off");
       logged_off = true;
     }
-    if (!on && g_auto_playing && now - off_since > kPauseAfter) {
-      g_auto_playing = false;
-      SpotifyCommandAsync("pause");
+    // Playing unheard (no radio on it) for kPauseAfter, with the overlay
+    // closed: pause; the radio coming on plays it on.
+    if (on || !st.Playing() || g_hold.load()) {
+      unheard_since = now;
+    } else if (now - unheard_since > kPauseAfter) {
+      Log("pausing: nothing plays the station\n");
+      soloist::Pause();
+      unheard_since = now;
     }
     was_on = on;
   }
@@ -474,15 +375,14 @@ void StartFollowing() {
   static std::once_flag once;
   std::call_once(once, [] {
     RefreshGain();
-    WatchSpotify();
+    soloist::Start();
     std::thread(FollowLoop).detach();
-    atexit(PauseOnExit);
   });
 }
 
 }  // namespace
 
-// The capture is started (and retried) by FollowLoop, never on the game's
+// The player and the capture are started (and retried) off the game's
 // threads.
 void StartCapture() {
   if (@available(macOS 14.2, *)) {
@@ -531,12 +431,21 @@ void RadioClosed() { g_open.fetch_sub(1); }
 
 void NoteRadioRead() { g_last_read.store(NowNs(), std::memory_order_relaxed); }
 
+bool RadioHeard() { return RadioOn(); }
+
 float Gain() { return g_gain.load(std::memory_order_relaxed); }
 
-// Spotify's "previous track" past the first few seconds of a song restarts it;
-// from position 0 it goes back a song, like the radio's button.
+void HoldPlayback(bool hold) { g_hold.store(hold); }
+
+// The radio's previous button goes back a song, not to the start of this one
+// (the player's "previous" past the first seconds restarts the song).
 void SpotifySkip(int direction) {
-  SpotifyCommandAsync(direction < 0 ? "set player position to 0\nprevious track" : "next track");
+  if (direction > 0) {
+    soloist::Next();
+  } else {
+    soloist::Seek(0);
+    soloist::Prev();
+  }
 }
 
 std::string NowPlaying(uint64_t* version) {

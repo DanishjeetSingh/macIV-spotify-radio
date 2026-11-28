@@ -1,4 +1,5 @@
-// Spotify's audio for the game's user-music station (see spotify_tap.mm).
+// The Soloist player's audio for the game's user-music station (see
+// spotify_tap.mm).
 #pragma once
 
 #include <algorithm>
@@ -12,9 +13,9 @@ namespace spotify_radio {
 // Sample rate of the capture (s16 interleaved stereo).
 constexpr int kRate = 48000;
 
-// Starts capturing Spotify, once (retried off the game's threads until it
-// works). The capture then stays up for the session: it keeps Spotify off the
-// speakers, so it is only heard through the radio.
+// Starts the player (soloist.h) and capturing it, once (retried off the
+// game's threads until it works). The capture then stays up for the session:
+// it keeps the player off the speakers, so it is only heard through the radio.
 void StartCapture();
 bool Capturing();
 
@@ -27,18 +28,23 @@ size_t ReadAt(int64_t pos, int16_t* out, size_t frames);
 
 // The car radio's readers of the station. The radio counts as on while one is
 // open and keeps reading (it reads every ~2.6 s while it plays; reads stop
-// while the game is paused). Spotify plays while it is on and pauses 10 s after
-// it goes off.
+// while the game is paused). The player plays when it comes on and pauses
+// after 10 s of playing with nothing on the station.
 void RadioOpened();
 void RadioClosed();
 void NoteRadioRead();
+// A radio plays the station near you right now.
+bool RadioHeard();
 
-// Spotify's previous (-1) or next (+1) song: the radio's own previous/next
+// While held (the overlay is open), the player is not paused for playing
+// unheard.
+void HoldPlayback(bool hold);
+
+// The player's previous (-1) or next (+1) song: the radio's own previous/next
 // track buttons.
 void SpotifySkip(int direction);
-// What Spotify is playing, "Artist - Title" (empty if nothing), and a number
-// that changes whenever it does. Kept up to date from Spotify's own
-// announcements while the game runs.
+// What the player is playing, "Artist - Title" (empty if nothing), and a
+// number that changes whenever it does.
 std::string NowPlaying(uint64_t* version = nullptr);
 
 // The "SpotifyRadioGainDb" setting as a factor (+4 dB if unset, -12 to +12),

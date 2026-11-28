@@ -3,6 +3,8 @@
 # into a macIV-built "Grand Theft Auto IV.app" (the original is kept as .orig).
 #
 #   ./install.sh [path/to/Grand Theft Auto IV.app]     install (or update)
+#   ./install.sh --key                                  save your Soloist key
+#   ./install.sh --client-id <id>                       your Spotify app (search, library)
 #   ./install.sh --uninstall [app]                      put the original back
 #
 # KIT=/path/to/kit overrides where the Liberty Pro Max builder kit is found.
@@ -10,6 +12,42 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UNINSTALL=no
+SOLOIST_DIR="$HOME/Library/Application Support/macIV-spotify-radio/soloist"
+SOLOIST_URL="https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
+
+# Spotify Soloist, Spotify's own headless player, from Spotify (never
+# redistributed here); the mod keeps it updated the same way.
+get_soloist() {
+	[ -x "$SOLOIST_DIR/bin/soloist" ] && return 0
+	echo "==> Downloading Spotify Soloist from Spotify (11 MB)"
+	local tmp
+	tmp="$(mktemp -d)"
+	curl -fL --progress-bar -o "$tmp/soloist.tar.gz" "$SOLOIST_URL"
+	tar -xzf "$tmp/soloist.tar.gz" -C "$tmp"
+	codesign --verify -R='anchor apple generic and identifier "com.spotify.soloist" and certificate leaf[subject.OU] = "2FNC3A47ZF"' "$tmp/soloist" ||
+		{ rm -rf "$tmp"; echo "error: the download is not signed by Spotify" >&2; exit 1; }
+	mkdir -p "$SOLOIST_DIR/bin" "$SOLOIST_DIR/data"
+	mv -f "$tmp/soloist" "$tmp/CHANGELOG.md" "$tmp/THIRD_PARTY_LICENSES.txt" "$SOLOIST_DIR/bin/" 2>/dev/null || mv -f "$tmp/soloist" "$SOLOIST_DIR/bin/"
+	rm -rf "$tmp"
+}
+
+if [ "${1:-}" = "--key" ]; then
+	get_soloist
+	echo "Make a key at https://developer.spotify.com/dashboard/soloist (with your Premium account)."
+	mkdir -p "$SOLOIST_DIR/data"
+	"$SOLOIST_DIR/bin/soloist" setup-api-key --data-dir "$SOLOIST_DIR/data"
+	chmod 600 "$SOLOIST_DIR/data/credentials/api_key" 2>/dev/null || true
+	echo "Saved. In the game, press \` for Spotify."
+	exit 0
+fi
+if [ "${1:-}" = "--client-id" ]; then
+	id="${2:-}"
+	[[ "$id" =~ ^[0-9a-f]{32}$ ]] || { echo "usage: ./install.sh --client-id <your app's 32-character Client ID>" >&2; exit 1; }
+	mkdir -p "$HOME/Library/Application Support/macIV-spotify-radio"
+	echo "$id" > "$HOME/Library/Application Support/macIV-spotify-radio/client-id"
+	echo "Saved. In the game, press \` and sign in (Return) once."
+	exit 0
+fi
 [ "${1:-}" = "--uninstall" ] && { UNINSTALL=yes; shift; }
 APP="${1:-$HOME/Downloads/Grand Theft Auto IV.app}"
 FW="$APP/Contents/Frameworks"
@@ -78,15 +116,20 @@ echo "==> Compiling"
 CXXFLAGS=(-std=gnu++20 -O2 -arch arm64 -mmacosx-version-min=14.0 -fPIC
 	-I"$HERE/src" -I"$KIT/include/runtime" -I"$KIT/include/deps")
 clang++ "${CXXFLAGS[@]}" -w -c "$BUILD/wmvcore.cpp" -o "$BUILD/wmvcore.o"
-clang++ "${CXXFLAGS[@]}" -w -fobjc-arc -c "$HERE/src/spotify_tap.mm" -o "$BUILD/spotify_tap.o"
 clang++ "${CXXFLAGS[@]}" -w -c "$HERE/src/radio_inject.cpp" -o "$BUILD/radio_inject.o"
+for f in spotify_tap soloist spotify_web overlay; do
+	clang++ "${CXXFLAGS[@]}" -Wall -Wno-unused-function -fobjc-arc -c "$HERE/src/$f.mm" -o "$BUILD/$f.o"
+done
 clang++ -dynamiclib -arch arm64 -mmacosx-version-min=14.0 \
 	-install_name @rpath/librecomp_wmvcore.dylib \
-	"$BUILD/wmvcore.o" "$BUILD/spotify_tap.o" "$BUILD/radio_inject.o" \
+	"$BUILD/wmvcore.o" "$BUILD/radio_inject.o" "$BUILD/spotify_tap.o" "$BUILD/soloist.o" \
+	"$BUILD/spotify_web.o" "$BUILD/overlay.o" \
 	"$KIT/lib/libavformat.a" "$KIT/lib/libavcodec.a" "$KIT/lib/libavutil.a" "$KIT/lib/libswresample.a" \
-	-L"$FW" -lrecomp_runtime -lrecomp_x87 -lrecomp_image \
+	-L"$FW" -lrecomp_runtime -lrecomp_x87 -lrecomp_image -lSDL3.0 \
 	-framework CoreFoundation -framework CoreVideo -framework CoreMedia \
 	-framework CoreAudio -framework AudioToolbox -framework Foundation -framework AppKit \
+	-framework QuartzCore -framework CoreText -framework CoreGraphics -framework ImageIO \
+	-framework Security \
 	-o "$BUILD/librecomp_wmvcore.dylib"
 
 # ---- Install --------------------------------------------------------------------
@@ -109,16 +152,21 @@ for d in "${MUSIC_DIRS[@]}"; do
 	done
 done
 
-# macOS asks before an app records another app's audio or controls Spotify;
-# both need a reason in Info.plist. Adding them changes the app, so the app is
-# re-signed (once: later updates only re-sign the library).
-if ! /usr/libexec/PlistBuddy -c "Print :NSAppleEventsUsageDescription" "$PLIST" >/dev/null 2>&1; then
-	/usr/libexec/PlistBuddy -c "Delete :NSAudioCaptureUsageDescription" "$PLIST" 2>/dev/null || true
-	/usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string 'GTA IV plays what Spotify is playing on the in-game radio.'" "$PLIST"
-	/usr/libexec/PlistBuddy -c "Add :NSAppleEventsUsageDescription string 'GTA IV plays and pauses Spotify when you tune the car radio to it.'" "$PLIST"
+# macOS asks before an app records another app's audio; that needs a reason
+# in Info.plist. Adding it changes the app, so the app is re-signed (once:
+# later updates only re-sign the library).
+if ! /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$PLIST" >/dev/null 2>&1; then
+	/usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string 'GTA IV plays your Spotify on the in-game radio.'" "$PLIST"
 	echo "==> Signing the app"
 	sign_app
 fi
 
+get_soloist
+if [ ! -s "$SOLOIST_DIR/data/credentials/api_key" ]; then
+	echo
+	echo "One more step: Spotify's player needs your personal key."
+	echo "Make one at https://developer.spotify.com/dashboard/soloist, then run: ./install.sh --key"
+fi
+
 echo "Done. Restart the game, run a Complete Scan of User Music (Settings > Audio) once,"
-echo "then tune a car radio to Independence FM."
+echo "tune a car radio to Independence FM, and press \` for the Spotify overlay."
