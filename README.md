@@ -48,7 +48,8 @@ The first time, macOS asks whether GTA IV may record other apps' audio (that's h
 | <kbd>`</kbd> | Open and close |
 | <kbd>←</kbd> <kbd>→</kbd> or <kbd>Tab</kbd> | Search, Liked Songs, Playlists, Recent, Queue |
 | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Page Up</kbd>/<kbd>Down</kbd> | Move |
-| <kbd>Return</kbd> | Play a song (within its playlist or album), or open a playlist, album or artist |
+| <kbd>Return</kbd> | Play a song (within its playlist or album; a song from Search plays as its radio), or open a playlist, album or artist |
+| <kbd>G</kbd> | Radio: Spotify's similar songs, starting from the song (or artist, album, playlist) |
 | <kbd>Space</kbd> | Play / pause |
 | <kbd>[</kbd> <kbd>]</kbd> | Previous / next song |
 | <kbd>S</kbd> / <kbd>R</kbd> | Shuffle / repeat |

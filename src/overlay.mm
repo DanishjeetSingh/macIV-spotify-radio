@@ -496,7 +496,7 @@ CGImageRef Render(const Snapshot& s, double pw, double ph, double scale) {
     keys = "Type to search    ↓ Results    ←→ Tabs    ` Close";
   else
     keys = "↑↓ Select    ⏎ Play / open    ←→ Tabs    Space Pause    [ ] Prev / next    "
-           "S Shuffle    R Repeat    Q Queue    ⌫ Back    ` Close";
+           "G Radio    S Shuffle    R Repeat    Q Queue    ⌫ Back    ` Close";
   Text(c, keys, pad, fy + 4, pw - 2 * pad - 180, Font(12), White(0.4));
   if (!s.m.note.empty() && Now() < s.m.note_until)
     Text(c, s.m.note, pw - pad, fy + 3, 180, Font(13, true), Accent(), 1);
@@ -900,6 +900,12 @@ void OnKey(const SDL_KeyboardEvent& k) {
       const std::string next = r == "off" ? "context" : r == "context" ? "track" : "off";
       soloist::SetRepeat(next);
       Note(m, next == "off" ? "Repeat off" : next == "track" ? "Repeat this song" : "Repeat on");
+    } else if (key == SDLK_G) {
+      if (const Item* it = selected(); it && it->kind != Item::Heading && !it->uri.empty()) {
+        soloist::Radio(it->uri);
+        Note(m, it->kind == Item::Track ? "Song radio" : it->kind == Item::Artist ? "Artist radio"
+             : it->kind == Item::Album ? "Album radio" : "Playlist radio");
+      }
     } else if (key == SDLK_Q) {
       if (const Item* it = selected(); it && it->kind == Item::Track) {
         soloist::AddToQueue(it->uri);

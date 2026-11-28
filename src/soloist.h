@@ -58,6 +58,9 @@ void Seek(int64_t ms);
 void SetShuffle(bool on);
 void SetRepeat(const std::string& mode);
 void AddToQueue(const std::string& track_uri);
+// Spotify's radio for a song, artist, album or playlist (similar music,
+// chosen by Spotify); a song's radio starts with the song itself.
+void Radio(const std::string& uri);
 void SetVolume(int percent);
 void Activate();
 

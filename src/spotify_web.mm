@@ -736,6 +736,11 @@ void PlayFrom(const std::string& key_in, int index) {
     if (!item.uri.empty()) soloist::Play(item.uri);
     return;
   }
+  // A song found by search plays as its radio: the song, then similar ones.
+  if (key.rfind("search:", 0) == 0) {
+    soloist::Radio(item.uri);
+    return;
+  }
   // The list's tracks from this one on (for lists that are not a playlist or
   // album: liked songs, recent, search, an artist's top tracks).
   std::vector<std::string> uris;

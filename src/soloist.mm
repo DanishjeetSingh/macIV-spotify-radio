@@ -576,6 +576,42 @@ void SetRepeat(const std::string& mode) {
 }
 void AddToQueue(const std::string& uri) { Send(@{@"command" : @"add_to_queue", @"uri" : @(uri.c_str())}); }
 void Activate() { Send(@{@"command" : @"activate"}); }
+void Radio(const std::string& uri) {
+  // spotify:<kind>:<id> -> spotify:station:<kind>:<id>
+  const size_t a = uri.find(':'), b = uri.find(':', a + 1);
+  if (a == std::string::npos || b == std::string::npos) return;
+  const std::string kind = uri.substr(a + 1, b - a - 1);
+  if (kind != "track" && kind != "artist" && kind != "album" && kind != "playlist") return;
+  const std::string station = "spotify:station:" + kind + ":" + uri.substr(b + 1);
+  std::thread([uri, kind, station] {
+    using namespace std::chrono_literals;
+    Log("soloist: radio for %s\n", uri.c_str());
+    Send(@{@"command" : @"set_shuffle", @"enabled" : @NO});
+    Send(@{@"command" : @"set_repeat_context", @"enabled" : @NO});
+    Send(@{@"command" : @"set_repeat_track", @"enabled" : @NO});
+    const bool seed = kind == "track";
+    const int volume = g_want_volume.load();
+    // A station starts with a song of its own: muted, the song asked for is
+    // queued and skipped to once the station has loaded its first one.
+    if (seed && volume > 0) Send(@{@"command" : @"set_volume", @"volume" : @0});
+    Send(@{@"command" : @"play", @"uri" : @(station.c_str())});
+    if (seed) {
+      auto loaded = [&] {
+        const State st = Get();
+        return st.context_uri == station && !st.track.uri.empty() && st.Playing();
+      };
+      for (int i = 0; i < 50 && !loaded(); i++) std::this_thread::sleep_for(100ms);
+      if (loaded() && Get().track.uri != uri) {
+        Send(@{@"command" : @"add_to_queue", @"uri" : @(uri.c_str())});
+        std::this_thread::sleep_for(300ms);
+        Send(@{@"command" : @"skip_next"});
+        for (int i = 0; i < 30 && Get().track.uri != uri; i++) std::this_thread::sleep_for(100ms);
+      }
+      if (volume > 0) Send(@{@"command" : @"set_volume", @"volume" : @(g_want_volume.load() > 0 ? g_want_volume.load() : volume)});
+    }
+  }).detach();
+}
+
 void SetVolume(int percent) {
   g_want_volume.store(std::clamp(percent, 0, 100));
   Send(@{@"command" : @"set_volume", @"volume" : @(g_want_volume.load())});
