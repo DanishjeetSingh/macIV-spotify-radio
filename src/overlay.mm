@@ -1,11 +1,12 @@
 // The in-game Spotify overlay: press ` (the key left of 1) in the game.
 //
-// It is a layer over the game's window (Core Animation composites it above
-// the game's Metal view), drawn with Core Graphics on its own thread; while
-// it is closed it is hidden and costs nothing. Its input comes from SDL: an
-// event filter takes the keyboard and mouse while it is open, so the game
-// does not see them (key releases still reach the game, so nothing it was
-// holding sticks).
+// It is a transparent window of its own, kept above the game's while open,
+// drawn with Core Graphics on its own thread; closed, it is gone and costs
+// nothing (the game's window is never touched, so macOS keeps showing the
+// game's frames directly). Its input comes from SDL: an event filter takes
+// the keyboard and mouse while it is open, so the game does not see them,
+// nor the releases of keys pressed meanwhile (keys held from before still
+// get theirs, so nothing the game was holding sticks).
 //
 // Left: what is playing. Right: Search, Liked Songs, Playlists, Recent and
 // the Queue, with playlists, albums and artists opening as their own lists.
@@ -526,32 +527,64 @@ NSWindow* WindowFor(SDL_WindowID id) {
   return (__bridge NSWindow*)p;
 }
 
+NSWindow* g_game = nil;    // the game's window
+NSPanel* g_window = nil;   // ours, over it while open
+
+// The overlay is its own transparent window, kept above the game's as a
+// child window while open and taken away when closed. The game's window
+// itself is never changed: anything added to it (even hidden, even removed
+// again) makes macOS composite the game's frames instead of showing them
+// directly, which costs GPU time every frame.
 bool EnsureHost(SDL_WindowID id) {
-  NSWindow* win = WindowFor(id);
-  if (!win) return false;
-  NSView* content = win.contentView;
-  if (g_host && g_host.superview == content) return true;
-  [g_host removeFromSuperview];
-  g_host = [[SROverlayView alloc] initWithFrame:content.bounds];
-  g_host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-  g_host.wantsLayer = YES;
-  g_host.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
-  g_dim = [CALayer layer];
-  g_dim.backgroundColor = CGColorCreateSRGB(0, 0, 0, 0.35);
-  g_dim.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-  g_dim.frame = g_host.layer.bounds;
-  g_panel = [CALayer layer];
-  g_panel.contentsGravity = kCAGravityResize;
-  g_panel.shadowColor = CGColorGetConstantColor(kCGColorBlack);
-  g_panel.shadowOpacity = 0.5;
-  g_panel.shadowRadius = 30;
-  g_panel.shadowOffset = CGSizeMake(0, -8);
-  [g_host.layer addSublayer:g_dim];
-  [g_host.layer addSublayer:g_panel];
-  g_host.hidden = YES;
-  [content addSubview:g_host positioned:NSWindowAbove relativeTo:nil];
-  Log("overlay: ready over the game's window\n");
+  NSWindow* game = WindowFor(id);
+  if (!game) game = g_game;
+  if (!game) return false;
+  g_game = game;
+  if (!g_window) {
+    g_window = [[NSPanel alloc] initWithContentRect:game.frame
+                                          styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                            backing:NSBackingStoreBuffered
+                                              defer:YES];
+    g_window.opaque = NO;
+    g_window.backgroundColor = NSColor.clearColor;
+    g_window.hasShadow = NO;
+    g_window.ignoresMouseEvents = YES;  // and it never takes the keyboard (borderless)
+    g_window.releasedWhenClosed = NO;
+    g_window.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                  NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient;
+    g_host = [[SROverlayView alloc] initWithFrame:NSMakeRect(0, 0, game.frame.size.width, game.frame.size.height)];
+    g_host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    g_host.wantsLayer = YES;
+    g_host.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
+    g_window.contentView = g_host;
+    g_dim = [CALayer layer];
+    g_dim.backgroundColor = CGColorCreateSRGB(0, 0, 0, 0.35);
+    g_dim.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    g_dim.frame = g_host.layer.bounds;
+    g_panel = [CALayer layer];
+    g_panel.contentsGravity = kCAGravityResize;
+    g_panel.shadowColor = CGColorGetConstantColor(kCGColorBlack);
+    g_panel.shadowOpacity = 0.5;
+    g_panel.shadowRadius = 30;
+    g_panel.shadowOffset = CGSizeMake(0, -8);
+    [g_host.layer addSublayer:g_dim];
+    [g_host.layer addSublayer:g_panel];
+    Log("overlay: ready over the game's window\n");
+  }
   return true;
+}
+
+void ShowWindow(bool show) {
+  if (!g_window || !g_game) return;
+  if (show) {
+    [g_window setFrame:g_game.frame display:NO];
+    g_dim.frame = g_host.layer.bounds;
+    if (g_window.parentWindow != g_game) [g_game addChildWindow:g_window ordered:NSWindowAbove];
+    [g_window orderFront:nil];
+  } else {
+    if (g_window.parentWindow) [g_window.parentWindow removeChildWindow:g_window];
+    [g_window orderOut:nil];
+  }
 }
 
 CGRect PanelRect(CGSize view) {
@@ -623,7 +656,7 @@ void RequestRender(bool force = false) {
         if (cur.key == s.level.key) cur.top = TopFor(s.page, cur.top, focus ? cur.sel : -1, r.size.height - 200);
       }
       dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_panel && img) {
+        if (g_panel && img && g_open.load()) {
           [CATransaction begin];
           [CATransaction setDisableActions:YES];
           // Core Animation's y is upwards: the rect is centred, so it holds.
@@ -705,7 +738,8 @@ void SetOpen(bool open, SDL_WindowID window) {
     NoteViewSize();
     soloist::Start();
     LoadCurrent();
-    g_host.hidden = NO;
+    ShowWindow(true);
+    NoteViewSize();
     g_drawn.store(0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -719,8 +753,8 @@ void SetOpen(bool open, SDL_WindowID window) {
     Tick();
     RequestRender(true);
   } else {
-    g_host.hidden = YES;
     g_panel.contents = nil;  // the picture's memory goes while closed
+    ShowWindow(false);
   }
 }
 
@@ -930,6 +964,11 @@ void OnKey(const SDL_KeyboardEvent& k) {
 
 SDL_EventFilter g_prev_filter = nullptr;
 void* g_prev_data = nullptr;
+// Keys (scancodes) and mouse buttons that went down while the overlay took
+// them: their releases are the overlay's too (GTA's menus act on releases).
+// Keys held from before it opened still get their releases.
+bool g_key_ours[SDL_SCANCODE_COUNT] = {};
+bool g_button_ours[8] = {};
 
 bool SDLCALL Filter(void* /*data*/, SDL_Event* e) {
   if (g_prev_filter && !g_prev_filter(g_prev_data, e)) return false;
@@ -942,18 +981,35 @@ bool SDLCALL Filter(void* /*data*/, SDL_Event* e) {
           @autoreleasepool {
             SetOpen(true, e->key.windowID);
           }
-          return !g_open.load();  // not drawn: the game keeps the key
+          if (!g_open.load()) return true;  // not drawn: the game keeps the key
+          if (e->key.scancode < SDL_SCANCODE_COUNT) g_key_ours[e->key.scancode] = true;
+          return false;
         }
         return true;
       }
+      if (e->key.scancode < SDL_SCANCODE_COUNT) g_key_ours[e->key.scancode] = true;
       @autoreleasepool {
         OnKey(e->key);
       }
       return false;
+    case SDL_EVENT_KEY_UP:
+      if (e->key.scancode < SDL_SCANCODE_COUNT && g_key_ours[e->key.scancode]) {
+        g_key_ours[e->key.scancode] = false;
+        return false;
+      }
+      return true;
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+      if (e->button.button < 8 && g_button_ours[e->button.button]) {
+        g_button_ours[e->button.button] = false;
+        return false;
+      }
+      return true;
     case SDL_EVENT_TEXT_INPUT:
     case SDL_EVENT_TEXT_EDITING:
     case SDL_EVENT_MOUSE_MOTION:
+      return !open;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+      if (open && e->button.button < 8) g_button_ours[e->button.button] = true;
       return !open;
     case SDL_EVENT_MOUSE_WHEEL:
       if (!open) return true;
