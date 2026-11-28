@@ -2,6 +2,8 @@
 
 Your Spotify, live on Independence FM in GTA IV on Mac, with an in-game Spotify overlay. You don't need the Spotify app.
 
+![The Spotify overlay over GTA IV, with Liked Songs and the song playing](docs/overlay-in-game.jpg)
+
 It's played by the game's own radio. The volume slider works, it sounds like it's coming from the car, and it pauses with the game.
 
 - **Spotify in the game.** Press <kbd>`</kbd> (the key left of 1) for the overlay: search, Liked Songs, your playlists, recently played and the queue, with the song that's playing and its cover. Pick a song and it plays on the radio.
