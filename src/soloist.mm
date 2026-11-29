@@ -322,7 +322,16 @@ std::atomic<bool> g_ws_up{false};
 void Receive(NSURLSessionWebSocketTask* task) {
   [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* msg, NSError* err) {
     if (err || !msg) {
-      g_ws_up.store(false);
+      bool current = false;
+      {
+        std::lock_guard<std::mutex> l(g_ws_mu);
+        current = (g_ws == task);
+      }
+      if (current) {
+        if (err && err.code != NSURLErrorCancelled)
+          Log("soloist: socket receive error: %s\n", err.localizedDescription.UTF8String);
+        g_ws_up.store(false);
+      }
       return;
     }
     @autoreleasepool {
@@ -346,11 +355,25 @@ void Send(NSDictionary* cmd) {
     m[@"type"] = @"command";
     NSData* d = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
     NSString* s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-    std::lock_guard<std::mutex> l(g_ws_mu);
-    if (!g_ws || !g_ws_up.load()) return;
-    [g_ws sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:s]
+    NSURLSessionWebSocketTask* task = nil;
+    {
+      std::lock_guard<std::mutex> l(g_ws_mu);
+      if (!g_ws || !g_ws_up.load()) return;
+      task = g_ws;
+    }
+    [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:s]
         completionHandler:^(NSError* e) {
-          if (e) g_ws_up.store(false);
+          if (!e) return;
+          bool current = false;
+          {
+            std::lock_guard<std::mutex> l(g_ws_mu);
+            current = (g_ws == task);
+          }
+          if (current) {
+            if (e.code != NSURLErrorCancelled)
+              Log("soloist: socket send error: %s\n", e.localizedDescription.UTF8String);
+            g_ws_up.store(false);
+          }
         }];
   }
 }

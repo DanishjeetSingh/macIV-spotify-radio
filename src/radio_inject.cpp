@@ -204,7 +204,11 @@ uint32_t g_next_id = 1;
 // The playing track closed early: if another one plays within kSkipWindow,
 // that was a skip.
 constexpr int kTracks = 3;  // Spotify Live 1-3
-constexpr auto kSkipWindow = std::chrono::seconds(3);
+constexpr auto kSkipWindow = std::chrono::seconds(5);
+// Settings -> Audio -> Independence FM Mode (GTAIV.exe 1.0.8.0):
+// 0 = Radio (blocks track skipping completely in 0x008CFE40!),
+// 1 = Sequential (deterministic 1->2->3 order for Next/Prev), 2 = Shuffle.
+constexpr uint32_t kUserMusicMode = 0x010FC33C;
 struct Departed {
   int number = 0;
   Clock::time_point when{};
@@ -598,6 +602,18 @@ void TuneCity(City& c) {
   const uint8_t locked = S8(kLastLocked);
   if (S8(user + kStIndex) >= n - (locked == 1 ? 1 : 0))
     return Skip(c, "the user-music station cannot be tuned yet");
+  // Keep Independence FM in Sequential mode (1): Radio mode (0) completely
+  // disables both controller D-pad and keyboard B/N track skipping in
+  // 0x008CFE40, and Shuffle mode (2) breaks Next vs Previous detection across
+  // the 3 dummy tracks. Running here (after stations load) means SETTINGS.CFG
+  // has already been loaded and the station's per-frame update (0x007D8F84)
+  // picks up the change immediately.
+  uint32_t mode = 0;
+  if (SafeRead32(kUserMusicMode, &mode) && mode != 1) {
+    recomp::Wr32(kUserMusicMode, 1);
+    Log("radio: Independence FM mode was %u (%s); set to Sequential so track skipping works\n",
+        mode, mode == 0 ? "Radio" : mode == 2 ? "Shuffle" : "other");
+  }
   // NPC cars.
   if (S8(uset + kSetGenre) != kCarGenre) *recomp::GPtr(uset + kSetGenre) = kCarGenre;
   if (S32(user + kStGenre) != kCarGenre) recomp::Wr32(user + kStGenre, kCarGenre);

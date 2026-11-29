@@ -815,6 +815,7 @@ void Activate(Model& m) {
   if (l.sel < 0 || l.sel >= int(p.items.size())) return;
   const Item it = p.items[size_t(l.sel)];
   if (it.kind == Item::Track) {
+    spotify_radio::NoteUserPaused(false);
     if (l.key == "queue") {
       soloist::Play(it.uri);
     } else {
@@ -920,11 +921,14 @@ void OnKey(const SDL_KeyboardEvent& k) {
     } else if (key == SDLK_BACKSPACE) {
       Back(m);
     } else if (key == SDLK_SPACE) {
-      spotify_radio::NoteUserPlayPause();
-      soloist::Get().Playing() ? soloist::Pause() : soloist::Play();
+      const bool pause = soloist::Get().Playing();
+      spotify_radio::NoteUserPaused(pause);
+      pause ? soloist::Pause() : soloist::Play();
     } else if (key == SDLK_RIGHTBRACKET || key == SDLK_N) {
+      spotify_radio::NoteUserPaused(false);
       soloist::Next();
     } else if (key == SDLK_LEFTBRACKET || key == SDLK_B || key == SDLK_P) {
+      spotify_radio::NoteUserPaused(false);
       soloist::Prev();
     } else if (key == SDLK_S) {
       const bool on = !soloist::Get().shuffle;
@@ -937,6 +941,7 @@ void OnKey(const SDL_KeyboardEvent& k) {
       Note(m, next == "off" ? "Repeat off" : next == "track" ? "Repeat this song" : "Repeat on");
     } else if (key == SDLK_G) {
       if (const Item* it = selected(); it && it->kind != Item::Heading && !it->uri.empty()) {
+        spotify_radio::NoteUserPaused(false);
         soloist::Radio(it->uri);
         Note(m, it->kind == Item::Track ? "Song radio" : it->kind == Item::Artist ? "Artist radio"
              : it->kind == Item::Album ? "Album radio" : "Playlist radio");

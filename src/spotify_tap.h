@@ -39,9 +39,9 @@ bool RadioHeard();
 // While held (the overlay is open), the player is not paused for playing
 // unheard.
 void HoldPlayback(bool hold);
-// You paused or played it by hand (the overlay): the radio stops nudging the
-// player to play until it next comes on.
-void NoteUserPlayPause();
+// You paused or resumed it by hand (the overlay): while paused, the radio
+// does not auto-resume until you resume or tune back in.
+void NoteUserPaused(bool paused);
 
 // The player's previous (-1) or next (+1) song: the radio's own previous/next
 // track buttons.

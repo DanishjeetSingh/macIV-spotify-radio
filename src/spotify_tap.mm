@@ -37,8 +37,11 @@ namespace {
 constexpr size_t kRingFrames = kRate * 60;  // the last 60 s of Spotify
 
 struct State {
-  std::mutex mu;  // guards everything but `published`
-  bool running = false;
+  // Tap lifecycle (FollowLoop only). Never taken by the Core Audio IO callback,
+  // ReadAt(), or Capturing() — holding a mutex shared with the IO callback
+  // across AudioDeviceStop() deadlocks Core Audio.
+  std::mutex ctl_mu;
+  std::atomic<bool> running{false};
   AudioObjectID tap = kAudioObjectUnknown;
   AudioObjectID agg = kAudioObjectUnknown;
   AudioDeviceIOProcID proc = nullptr;
@@ -49,7 +52,9 @@ struct State {
 
   // Frame t of the capture lives at ring[t % kRingFrames]; `written` is the
   // next t, `published` the same as of the last capture callback (read
-  // without the lock).
+  // without the lock). `ring_mu` is held only around short ring copies and
+  // resampler state — never around Core Audio API calls.
+  std::mutex ring_mu;
   std::vector<int16_t> ring = std::vector<int16_t>(kRingFrames * 2);
   uint64_t written = 0;
   std::atomic<uint64_t> published{0};
@@ -74,10 +79,10 @@ void Push(State& s, float l, float r) {
   s.written++;
 }
 
-// Appends `n` input frames resampled to kRate.
+// Appends `n` input frames resampled to kRate (caller holds `s.ring_mu`).
 template <typename Get>
-void Feed(State& s, size_t n, Get get) {
-  const double step = s.in_rate / kRate;  // input frames per output frame
+void Feed(State& s, double in_rate, size_t n, Get get) {
+  const double step = in_rate / kRate;  // input frames per output frame
   for (size_t i = 0; i < n; i++) {
     float l, r;
     get(i, &l, &r);
@@ -139,7 +144,10 @@ std::vector<AudioObjectID> PlayerProcesses() {
   return out;
 }
 
+// Caller holds `s.ctl_mu`, NEVER `s.ring_mu` (AudioDeviceStop waits for any
+// running IO callback to finish, and the IO callback takes `s.ring_mu`).
 void StopLocked(State& s) {
+  s.running.store(false, std::memory_order_release);
   if (@available(macOS 14.2, *)) {
     if (s.agg != kAudioObjectUnknown) {
       if (s.proc) {
@@ -155,8 +163,14 @@ void StopLocked(State& s) {
       s.tap = kAudioObjectUnknown;
     }
   }
-  s.running = false;
-  s.have_last = false;
+  s.out_dev = kAudioObjectUnknown;
+  // Safe now: the IO proc is destroyed so no callback can run concurrently.
+  {
+    std::lock_guard<std::mutex> rl(s.ring_mu);
+    s.have_last = false;
+    s.phase = 0.0;
+  }
+  s.peak.store(0.f, std::memory_order_relaxed);
 }
 
 // Why the last start failed, so a failure that repeats is logged once.
@@ -226,46 +240,52 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
       return false;
     }
     const bool non_interleaved = fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved;
+    const double in_rate = s.in_rate;
     err = AudioDeviceCreateIOProcIDWithBlock(
         &s.proc, s.agg, nullptr,
         ^(const AudioTimeStamp*, const AudioBufferList* in, const AudioTimeStamp*,
           AudioBufferList*, const AudioTimeStamp*) {
           if (!in || in->mNumberBuffers == 0) return;
           State& st = S();
-          std::lock_guard<std::mutex> l(st.mu);
-          if (non_interleaved) {
-            const float* L = static_cast<const float*>(in->mBuffers[0].mData);
-            const float* R =
-                in->mNumberBuffers > 1 ? static_cast<const float*>(in->mBuffers[1].mData) : L;
-            if (!L) return;
-            float pk = 0.f;
-            Feed(st, in->mBuffers[0].mDataByteSize / sizeof(float), [&](size_t i, float* l, float* r) {
-              *l = L[i];
-              *r = R[i];
-              pk = std::max(pk, std::max(std::fabs(*l), std::fabs(*r)));
-            });
-            NotePeak(st, pk);
-          } else {
-            const AudioBuffer& b = in->mBuffers[0];
-            const int ch = std::max<int>(1, b.mNumberChannels);
-            const float* p = static_cast<const float*>(b.mData);
-            if (!p) return;
-            float pk = 0.f;
-            Feed(st, b.mDataByteSize / sizeof(float) / ch, [&](size_t i, float* l, float* r) {
-              *l = p[i * ch];
-              *r = p[i * ch + (ch > 1 ? 1 : 0)];
-              pk = std::max(pk, std::max(std::fabs(*l), std::fabs(*r)));
-            });
-            NotePeak(st, pk);
+          uint64_t written = 0;
+          float pk = 0.f;
+          {
+            std::lock_guard<std::mutex> l(st.ring_mu);
+            if (non_interleaved) {
+              const float* L = static_cast<const float*>(in->mBuffers[0].mData);
+              const float* R =
+                  in->mNumberBuffers > 1 ? static_cast<const float*>(in->mBuffers[1].mData) : L;
+              if (!L) return;
+              Feed(st, in_rate, in->mBuffers[0].mDataByteSize / sizeof(float),
+                   [&](size_t i, float* l, float* r) {
+                     *l = L[i];
+                     *r = R[i];
+                     pk = std::max(pk, std::max(std::fabs(*l), std::fabs(*r)));
+                   });
+            } else {
+              const AudioBuffer& b = in->mBuffers[0];
+              const int ch = std::max<int>(1, b.mNumberChannels);
+              const float* p = static_cast<const float*>(b.mData);
+              if (!p) return;
+              Feed(st, in_rate, b.mDataByteSize / sizeof(float) / ch,
+                   [&](size_t i, float* l, float* r) {
+                     *l = p[i * ch];
+                     *r = p[i * ch + (ch > 1 ? 1 : 0)];
+                     pk = std::max(pk, std::max(std::fabs(*l), std::fabs(*r)));
+                   });
+            }
+            written = st.written;
           }
-          st.published.store(st.written, std::memory_order_release);
+          NotePeak(st, pk);
+          st.published.store(written, std::memory_order_release);
         });
     if (err != noErr || (err = AudioDeviceStart(s.agg, s.proc)) != noErr) {
       StopLocked(s);
       Fail("cannot capture the player: the capture does not start (" + std::to_string(err) + ")");
       return false;
     }
-    s.running = true;
+    s.peak.store(0.f, std::memory_order_relaxed);
+    s.running.store(true, std::memory_order_release);
     g_last_failure.clear();
     Log("capturing the player (%.0f Hz, clocked by %s)\n", s.in_rate,
         out_uid ? out_uid.UTF8String : "no output device");
@@ -313,7 +333,7 @@ bool RadioOn() {
 
 constexpr auto kPauseAfter = std::chrono::seconds(10);
 std::atomic<bool> g_hold{false};
-std::atomic<uint64_t> g_user_play_pause{0};  // bumped by NoteUserPlayPause
+std::atomic<bool> g_user_paused{false};  // set only when user pauses in overlay
 
 // ---- What the player is playing -----------------------------------------------------
 
@@ -337,15 +357,12 @@ void TrackNowPlaying() {
 void FollowLoop() {
   using Clock = std::chrono::steady_clock;
   bool was_on = false, logged_off = true;
-  Clock::time_point off_since = Clock::now(), unheard_since{}, next_tick{}, next_retry{},
-                    next_capture_check{}, next_nudge{}, last_rebuild{};
+  Clock::time_point off_since = Clock::now(), unheard_since{}, unplaying_since{}, next_tick{},
+                    next_retry{}, next_capture_check{}, next_nudge{}, last_rebuild{};
   int retries = 0;
-  // The player started playing since the radio came on (or you chose to
-  // pause it); until then a "play" that went missing is sent again.
-  bool started = true;
   int nudges = 0, last_pid = 0, stalled = 0, silent = 0;
   Clock::time_point next_level_log{};
-  uint64_t seen_user = 0, last_published = 0;
+  uint64_t last_published = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const auto now = Clock::now();
@@ -355,13 +372,15 @@ void FollowLoop() {
       RefreshGain();
     }
     TrackNowPlaying();
+    bool rebuilt = false;
     if (g_want_capture.load() && now >= next_capture_check) {
       State& s = S();
-      std::lock_guard<std::mutex> l(s.mu);
+      std::lock_guard<std::mutex> l(s.ctl_mu);
+      const bool is_running = s.running.load(std::memory_order_acquire);
       // Up: a check a second. Waiting for the player's audio: ten a second.
-      next_capture_check = now + std::chrono::milliseconds(s.running ? 1000 : 100);
+      next_capture_check = now + std::chrono::milliseconds(is_running ? 1000 : 100);
       if (@available(macOS 14.2, *)) {
-        if (s.running) {
+        if (is_running) {
           // Rebuild the tap if the player's output changed rate, or the
           // player was restarted (a new process).
           AudioStreamBasicDescription fmt = {};
@@ -369,15 +388,16 @@ void FollowLoop() {
                                     fmt.mSampleRate > 0 && fmt.mSampleRate != s.in_rate;
           const bool procs_changed = PlayerProcesses() != s.procs;
           // The capture stopped delivering while the player plays (an output
-          // device change can do that): two checks in a row, then rebuild.
+          // device change can do that): three checks in a row, then rebuild.
           const uint64_t pub = s.published.load(std::memory_order_relaxed);
-          const bool player_playing = soloist::Get().status == "playing";
+          const soloist::State pst = soloist::Get();
+          const bool player_playing = pst.status == "playing";
           stalled = player_playing && pub == last_published ? stalled + 1 : 0;
           last_published = pub;
-          // Captured, but silent, while the player plays (checked once a
-          // second: the loudest sample of the last second).
+          // Captured, but dead-silent, while the player plays (6 s so quiet
+          // song intros/outros do not trigger unnecessary rebuilds).
           const float peak = s.peak.exchange(0.f, std::memory_order_relaxed);
-          silent = player_playing && peak < 1e-4f ? silent + 1 : 0;
+          silent = player_playing && peak < 1e-5f ? silent + 1 : 0;
           if (player_playing && now >= next_level_log) {
             next_level_log = now + std::chrono::seconds(60);
             Log("capture level: peak %.3f\n", peak);
@@ -385,65 +405,96 @@ void FollowLoop() {
           // The output device changed (AirPods connected or gone): the
           // capture is clocked by the old one.
           const bool device_changed = DefaultOutput() != s.out_dev;
-          const bool stuck = (stalled >= 2 || silent >= 3) && now - last_rebuild > std::chrono::seconds(10);
+          const bool stuck = (stalled >= 3 || silent >= 6) && now - last_rebuild > std::chrono::seconds(5);
           if (rate_changed || procs_changed || device_changed || stuck) {
             Log("the player's audio changed (%s); capturing it again\n",
                 rate_changed     ? "sample rate"
                 : procs_changed  ? "restarted"
                 : device_changed ? "output device"
-                : stalled >= 2   ? "no audio for 2 s"
-                                 : "silent for 3 s while playing");
-            silent = 0;
+                : stalled >= 3   ? "no audio for 3 s"
+                                 : "silent for 6 s while playing");
             StopLocked(s);
-            StartLocked(s);
+            if (device_changed) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            if (!StartLocked(s)) {
+              // Core Audio may still be switching Bluetooth routes: retry shortly.
+              retries = 0;
+              next_retry = Clock::now() + std::chrono::milliseconds(250);
+              next_capture_check = next_retry;
+            }
             stalled = 0;
-            last_rebuild = now;
+            silent = 0;
+            last_published = s.published.load(std::memory_order_relaxed);
+            last_rebuild = Clock::now();
+            rebuilt = true;
           }
         } else if (now >= next_retry) {
-          // Not capturing yet (the player is starting, no permission yet):
-          // try, then retry less and less often.
+          // Not capturing yet (the player is starting, device settling, no
+          // permission yet): try, then retry less and less often.
           if (!StartLocked(s)) {
-            // No audio from the player yet: look again soon (cheap). Other
-            // failures (permission): less and less often.
             const bool waiting = PlayerProcesses().empty();
             retries = waiting ? 0 : std::min(retries + 1, 4);
             next_retry = now + std::chrono::milliseconds(waiting ? 100 : 250 << retries);
           } else {
             retries = 0;
+            stalled = 0;
+            silent = 0;
+            last_published = s.published.load(std::memory_order_relaxed);
+            last_rebuild = Clock::now();
+            rebuilt = true;
           }
         }
       }
     }
     const soloist::State st = soloist::Get();
-    const uint64_t user = g_user_play_pause.load();
     if (on && !was_on) {
-      started = st.Playing();
+      g_user_paused.store(false, std::memory_order_relaxed);
       nudges = 0;
+      unplaying_since = st.Playing() ? Clock::time_point{} : now;
       next_nudge = now + std::chrono::seconds(3);
-      seen_user = user;
-      if (st.logged_in) soloist::Play();
+      if (st.logged_in && !st.Playing()) {
+        if (!st.active) soloist::Activate();
+        soloist::Play();
+      }
     }
-    // A restarted player comes back paused: the radio plays it again.
+    // A restarted player or rebuilt capture may come back paused: reset nudge
+    // backoff so playback resumes promptly if the radio is on.
     if (const int pid = soloist::Pid(); pid != last_pid) {
       last_pid = pid;
       if (pid > 0) {
-        started = false;
+        g_user_paused.store(false, std::memory_order_relaxed);
         nudges = 0;
-        next_nudge = now + std::chrono::seconds(3);
+        unplaying_since = now;
+        next_nudge = now + std::chrono::seconds(2);
       }
     }
-    if (st.Playing() || user != seen_user) started = true;
-    seen_user = user;
-    // The radio is on and the player still is not playing (the "play" was
-    // lost, it was not signed in yet, it lost being the active device):
-    // ask again, a few times.
-    if (on && !started && st.logged_in && nudges < 5 && now >= next_nudge) {
-      Log("radio on but the player is %s; asking it to play again\n",
-          st.status.empty() ? "not ready" : st.status.c_str());
-      if (!st.active) soloist::Activate();
-      soloist::Play();
-      nudges++;
-      next_nudge = now + std::chrono::seconds(4);
+    if (rebuilt && on && !g_user_paused.load(std::memory_order_relaxed) && !st.Playing()) {
+      nudges = 0;
+      unplaying_since = now;
+      next_nudge = now + std::chrono::seconds(2);
+    }
+    if (st.Playing()) {
+      nudges = 0;
+      unplaying_since = {};
+    } else if (on && !g_user_paused.load(std::memory_order_relaxed) && st.logged_in) {
+      // Mid-session recovery: if Soloist pauses/drops active device (e.g.
+      // AirPods route change or Spotify Connect hiccup) while the radio is on
+      // and the user did not manually pause it, gently nudge it back to play.
+      if (unplaying_since == Clock::time_point{}) {
+        unplaying_since = now;
+        next_nudge = now + std::chrono::seconds(3);
+      }
+      if (now - unplaying_since >= std::chrono::seconds(3) && nudges < 12 && now >= next_nudge) {
+        Log("radio on but the player is %s; asking it to play again\n",
+            st.status.empty() ? "not ready" : st.status.c_str());
+        if (!st.active) soloist::Activate();
+        soloist::SetVolume(100);
+        soloist::Play();
+        nudges++;
+        static constexpr int kBackoffSec[] = {4, 6, 10, 15};
+        next_nudge = now + std::chrono::seconds(kBackoffSec[std::min(nudges - 1, 3)]);
+      }
+    } else {
+      unplaying_since = {};
     }
     if (!on && was_on) off_since = now;
     const bool settled_off = !on && now - off_since > std::chrono::seconds(1);
@@ -490,17 +541,13 @@ void StartCapture() {
   StartFollowing();
 }
 
-bool Capturing() {
-  State& s = S();
-  std::lock_guard<std::mutex> l(s.mu);
-  return s.running;
-}
+bool Capturing() { return S().running.load(std::memory_order_acquire); }
 
 uint64_t WritePos() { return S().published.load(std::memory_order_acquire); }
 
 size_t ReadAt(int64_t pos, int16_t* out, size_t frames) {
   State& s = S();
-  std::lock_guard<std::mutex> l(s.mu);
+  std::lock_guard<std::mutex> l(s.ring_mu);
   const int64_t newest = int64_t(s.written), oldest = newest - int64_t(kRingFrames);
   size_t got = 0;
   for (size_t i = 0; i < frames; i++) {
@@ -533,11 +580,12 @@ float Gain() { return g_gain.load(std::memory_order_relaxed); }
 
 void HoldPlayback(bool hold) { g_hold.store(hold); }
 
-void NoteUserPlayPause() { g_user_play_pause.fetch_add(1); }
+void NoteUserPaused(bool paused) { g_user_paused.store(paused, std::memory_order_relaxed); }
 
 // The radio's previous button goes back a song, not to the start of this one
 // (the player's "previous" past the first seconds restarts the song).
 void SpotifySkip(int direction) {
+  g_user_paused.store(false, std::memory_order_relaxed);
   if (direction > 0) {
     soloist::Next();
   } else {
