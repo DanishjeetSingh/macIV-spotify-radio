@@ -52,7 +52,7 @@ namespace {
 // ---- The model (what the overlay shows; changed on the main thread) -------------------------
 
 enum Tab { kSearch, kLiked, kPlaylists, kRecent, kQueue, kTabs };
-const char* const kTabNames[kTabs] = {"Search", "Liked Songs", "Playlists", "Recent", "Queue"};
+const char* const kTabNames[kTabs] = {"SEARCH", "LIKED", "PLAYLISTS", "RECENT", "QUEUE"};
 const char* const kTabKeys[kTabs] = {"", "liked", "playlists", "recent", "queue"};
 
 struct Level {
@@ -156,18 +156,26 @@ CGColorRef Rgb(double r, double g, double b, double a = 1) {
   return c;
 }
 
-CGColorRef White(double a = 1) { return Rgb(1, 1, 1, a); }
-CGColorRef Accent(double a = 1) { return Rgb(0.12, 0.84, 0.38, a); }  // Spotify green
+CGColorRef White(double a = 1) { return Rgb(0.93, 0.93, 0.91, a); }
+CGColorRef DarkText(double a = 1) { return Rgb(0.04, 0.04, 0.05, a); }
+CGColorRef Accent(double a = 1) { return Rgb(0.90, 0.66, 0.23, a); }       // GTA IV Liberty City gold/amber
+CGColorRef OnAirGreen(double a = 1) { return Rgb(0.42, 0.70, 0.42, a); }   // GTA IV HUD health green
 
-CTFontRef Font(double size, bool bold = false) {
+// GTA IV native typography: condensed bold for headers/tabs/HUD tags, clean
+// grotesque for track/artist rows.
+CTFontRef Font(double size, bool bold = false, bool condensed = false) {
   static std::mutex mu;
   static std::vector<std::pair<int, CTFontRef>> cache;
-  const int k = int(size * 10) * 2 + (bold ? 1 : 0);
+  const int k = int(size * 10) * 4 + (bold ? 2 : 0) + (condensed ? 1 : 0);
   std::lock_guard<std::mutex> l(mu);
   for (auto& [kk, f] : cache)
     if (kk == k) return f;
-  CTFontRef f = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem,
-                                              size, nullptr);
+  CFStringRef name = condensed ? CFSTR("HelveticaNeue-CondensedBold")
+                               : (bold ? CFSTR("HelveticaNeue-Bold") : CFSTR("HelveticaNeue-Medium"));
+  CTFontRef f = CTFontCreateWithName(name, size, nullptr);
+  if (!f)
+    f = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem,
+                                      size, nullptr);
   cache.push_back({k, f});
   return f;
 }
@@ -273,7 +281,7 @@ struct Snapshot {
   std::string signin_status;
 };
 
-constexpr double kRow = 52, kHeading = 34;
+constexpr double kRow = 42, kHeading = 26;
 
 double RowHeight(const Item& it) { return it.kind == Item::Heading ? kHeading : kRow; }
 
@@ -292,60 +300,69 @@ int TopFor(const spotify_web::Page& p, int top, int sel, double h) {
   return std::max(0, top);
 }
 
-void DrawNowPlaying(CGContextRef c, const Snapshot& s, double x, double y, double w, double bottom) {
+// Compact GTA IV "Now Playing" strip across the top of the docked radio panel.
+void DrawNowPlayingStrip(CGContextRef c, const Snapshot& s, double x, double y, double w, double h) {
   const soloist::State& st = s.st;
-  const CGRect art = CGRectMake(x, y, w, w);
+  Fill(c, CGRectMake(0, y, w + 2 * x, h), Rgb(0.05, 0.055, 0.06, 0.90));
+  const double art_sz = 54.0;
+  const double art_y = y + (h - art_sz) / 2.0;
+  const CGRect art = CGRectMake(x, art_y, art_sz, art_sz);
   if (!st.track.uri.empty()) {
-    Cover(c, st.track.cover_large.empty() ? st.track.cover_small : st.track.cover_large, art, 10);
+    Cover(c, st.track.cover_large.empty() ? st.track.cover_small : st.track.cover_large, art, 0);
   } else {
-    Fill(c, art, White(0.06), 10);
-    Text(c, "♫", x + w / 2, y + w / 2 - 40, 0, Font(64), White(0.25), 2);
+    Fill(c, art, White(0.06));
+    Text(c, "FM", x + art_sz / 2, art_y + 16, 0, Font(18, true, true), Accent(0.6), 2);
   }
-  y += w + 18;
-  Text(c, st.status == "playing" || st.status == "buffering" ? "NOW PLAYING" : st.track.uri.empty() ? "NOTHING PLAYING" : "PAUSED",
-       x, y, w, Font(11, true), Accent());
-  y += 20;
-  Text(c, st.track.title.empty() ? "Pick something on the right" : st.track.title, x, y, w, Font(20, true), White());
-  y += 28;
-  Text(c, st.track.artist, x, y, w, Font(15), White(0.75));
-  y += 21;
-  Text(c, st.track.album, x, y, w, Font(13), White(0.45));
-  y += 30;
-  // Progress.
-  const int64_t dur = st.track.duration_ms, pos = st.PositionNow();
-  Fill(c, CGRectMake(x, y, w, 4), White(0.15), 2);
-  if (dur > 0) Fill(c, CGRectMake(x, y, w * std::min(1.0, double(pos) / double(dur)), 4), White(0.9), 2);
-  y += 10;
-  if (dur > 0) {
-    Text(c, Clock(pos), x, y, 0, Font(12), White(0.5));
-    Text(c, Clock(dur), x + w, y, 0, Font(12), White(0.5), 1);
-  }
-  y += 28;
-  // Modes.
-  double px = x;
-  auto pill = [&](const std::string& label, bool on) {
-    const double tw = TextWidth(label, Font(12, true)) + 20;
-    Fill(c, CGRectMake(px, y, tw, 24), on ? Accent(0.22) : White(0.07), 12);
-    Text(c, label, px + 10, y + 5, 0, Font(12, true), on ? Accent() : White(0.5));
-    px += tw + 8;
+  CGContextSetStrokeColorWithColor(c, White(0.18));
+  CGContextSetLineWidth(c, 1);
+  CGContextStrokeRect(c, CGRectInset(art, 0.5, 0.5));
+
+  const double tx = x + art_sz + 12.0;
+  const double badge_w = 70.0;
+  const double tw = w - art_sz - 12.0 - badge_w;
+  const bool playing = st.status == "playing" || st.status == "buffering";
+
+  Text(c, st.track.title.empty() ? "NO TRACK SELECTED" : st.track.title, tx, art_y + 1, tw,
+       Font(14, true), White());
+  Text(c, st.track.artist.empty() ? "Choose a song below" : st.track.artist, tx, art_y + 19, tw,
+       Font(12), White(0.62));
+
+  // Crisp square SHF / RPT indicators on the right (GTA IV HUD badge style).
+  auto badge = [&](const char* label, double bx, double by, bool on) {
+    const double bw = 32.0, bh = 16.0;
+    Fill(c, CGRectMake(bx, by, bw, bh), on ? Accent(0.24) : White(0.06));
+    CGContextSetStrokeColorWithColor(c, on ? Accent(0.85) : White(0.16));
+    CGContextSetLineWidth(c, 1);
+    CGContextStrokeRect(c, CGRectMake(bx + 0.5, by + 0.5, bw - 1, bh - 1));
+    Text(c, label, bx + bw / 2, by + 2, 0, Font(10, true, true), on ? Accent() : White(0.45), 2);
   };
-  pill("Shuffle", st.shuffle);
-  pill(st.repeat == "track" ? "Repeat one" : "Repeat", st.repeat != "off");
-  // Where you hear it (at the bottom of the column).
-  const double ly = bottom - 18;
-  Fill(c, CGRectMake(x, ly + 4, 8, 8), s.heard ? Accent() : White(0.3), 4);
-  Text(c, s.heard ? "Playing on Independence FM" : "Tune a radio to Independence FM to hear it", x + 16, ly,
-       w - 16, Font(12), s.heard ? White(0.8) : White(0.45));
+  badge("SHF", x + w - 68, art_y + 2, st.shuffle);
+  badge(st.repeat == "track" ? "RP1" : "RPT", x + w - 32, art_y + 2, st.repeat != "off");
+
+  // Straight GTA IV progress bar + time.
+  const double bar_y = art_y + 42.0;
+  const double bar_w = w - art_sz - 12.0;
+  const int64_t dur = st.track.duration_ms, pos = st.PositionNow();
+  Fill(c, CGRectMake(tx, bar_y, bar_w, 3), White(0.16));
+  if (dur > 0) {
+    const double frac = std::min(1.0, double(pos) / double(dur));
+    Fill(c, CGRectMake(tx, bar_y, bar_w * frac, 3), playing ? Accent() : White(0.55));
+  }
+  const std::string tstr = dur > 0 ? (Clock(pos) + " / " + Clock(dur))
+                                   : (playing ? "LIVE" : "PAUSED");
+  Text(c, tstr, x + w, art_y + 22, 0, Font(11, true, true), White(0.52), 1);
+
+  Fill(c, CGRectMake(0, y + h - 1, w + 2 * x, 1), White(0.12));
 }
 
 // A setup step instead of the lists: a title and lines of text.
 void DrawMessage(CGContextRef c, double x, double y, double w, const std::string& title,
                  const std::vector<std::string>& lines) {
-  Text(c, title, x, y, w, Font(22, true), White());
-  y += 40;
+  Text(c, title, x, y, w, Font(17, true, true), Accent());
+  y += 28;
   for (const std::string& l : lines) {
-    Text(c, l, x, y, w, Font(15), White(0.7));
-    y += 26;
+    Text(c, l, x, y, w, Font(13), White(0.75));
+    y += 22;
   }
 }
 
@@ -354,62 +371,70 @@ void DrawList(CGContextRef c, const Snapshot& s, double x, double y, double w, d
   if (p.items.empty()) {
     std::string msg;
     if (s.m.tab == kSearch && s.level.key.empty()) msg = "Type to search Spotify.";
-    else if (p.loading || (p.version == 0 && s.level.key != "queue")) msg = "Loading…";
-    else if (!p.error.empty()) msg = p.error == "nothing found" ? "Nothing found." : "Couldn’t load this (" + p.error + ").";
-    else msg = s.m.tab == kQueue ? "Nothing queued." : "Nothing here yet.";
-    Text(c, msg, x, y + 8, w, Font(15), White(0.5));
+    else if (p.loading || (p.version == 0 && s.level.key != "queue")) msg = "LOADING…";
+    else if (!p.error.empty()) msg = p.error == "nothing found" ? "Nothing found." : "Couldn’t load (" + p.error + ").";
+    else msg = s.m.tab == kQueue ? "Queue is empty." : "Nothing here yet.";
+    Text(c, msg, x + 4, y + 10, w - 8, Font(13), White(0.55));
     return;
   }
   const bool focus = !(s.m.tab == kSearch && s.m.in_field && s.m.stack[kSearch].size() <= 1);
   const int sel = focus ? s.level.sel : -1;
   const int top = TopFor(p, s.level.top, sel, h);
   CGContextSaveGState(c);
-  CGContextClipToRect(c, CGRectMake(x - 8, y, w + 16, h));
+  CGContextClipToRect(c, CGRectMake(0, y, w + 2 * x, h));
   double ry = y;
   for (int i = top; i < int(p.items.size()) && ry < y + h; i++) {
     const Item& it = p.items[size_t(i)];
     if (it.kind == Item::Heading) {
-      Text(c, it.title, x, ry + 12, w, Font(12, true), White(0.45));
+      Fill(c, CGRectMake(0, ry, w + 2 * x, kHeading), Rgb(0.03, 0.035, 0.04, 0.75));
+      Text(c, it.title, x, ry + 6, w, Font(11.5, true, true), Accent(0.85));
       ry += kHeading;
       continue;
     }
     const bool selected = i == sel;
     const bool playing = !it.uri.empty() && it.uri == s.st.track.uri;
     if (selected) {
-      Fill(c, CGRectMake(x - 8, ry + 2, w + 16, kRow - 4), White(0.10), 8);
-      Fill(c, CGRectMake(x - 8, ry + 10, 3, kRow - 20), Accent(), 1.5);
+      // Iconic GTA IV Pause/Interaction menu solid off-white selection bar.
+      Fill(c, CGRectMake(0, ry, w + 2 * x, kRow), White(0.96));
+      Fill(c, CGRectMake(0, ry, 4, kRow), Accent());
+    } else if ((i & 1) == 1) {
+      Fill(c, CGRectMake(0, ry, w + 2 * x, kRow), White(0.025));
     }
-    const bool round = it.kind == Item::Artist;
-    Cover(c, it.image, CGRectMake(x, ry + 6, 40, 40), round ? 20 : 4);
+    Cover(c, it.image, CGRectMake(x, ry + 6, 30, 30), 0);
     std::string right;
     if (it.kind == Item::Track && it.duration_ms > 0) right = Clock(it.duration_ms);
     if ((it.kind == Item::Playlist || it.kind == Item::Album) && it.count > 0)
-      right = std::to_string(it.count) + (it.count == 1 ? " song" : " songs");
-    if (it.kind != Item::Track) right += right.empty() ? "›" : "  ›";
-    const double rw = right.empty() ? 0 : TextWidth(right, Font(13)) + 16;
-    const double tx = x + 52, tw = w - 52 - rw;
-    Text(c, (playing ? "♪ " : "") + it.title, tx, ry + 8, tw, Font(15, selected), playing ? Accent() : White());
+      right = std::to_string(it.count);
+    if (it.kind != Item::Track) right += right.empty() ? "›" : " ›";
+    const double rw = right.empty() ? 0 : TextWidth(right, Font(11.5, true, true)) + 12;
+    const double tx = x + 39, tw = w - 39 - rw;
+    CGColorRef title_col = selected ? DarkText() : (playing ? Accent() : White());
+    CGColorRef sub_col = selected ? DarkText(0.68) : White(0.52);
+    CGColorRef right_col = selected ? DarkText(0.72) : White(0.45);
+    Text(c, (playing ? "▸ " : "") + it.title, tx, ry + 6, tw, Font(13, selected || playing), title_col);
     std::string sub = it.subtitle;
     if (it.kind == Item::Playlist) sub = "Playlist" + (sub.empty() ? "" : " · " + sub);
     if (it.kind == Item::Album) sub = "Album" + (sub.empty() ? "" : " · " + sub);
-    Text(c, sub, tx, ry + 28, tw, Font(13), White(0.5));
-    if (!right.empty()) Text(c, right, x + w, ry + 17, 0, Font(13), White(0.45), 1);
+    Text(c, sub, tx, ry + 23, tw, Font(11.5), sub_col);
+    if (!right.empty()) Text(c, right, x + w, ry + 14, 0, Font(11.5, true, true), right_col, 1);
     ry += kRow;
   }
   CGContextRestoreGState(c);
-  // Scroll bar.
+  // Crisp thin scrollbar on right edge.
   double total = 0, before = 0;
   for (int i = 0; i < int(p.items.size()); i++) {
     total += RowHeight(p.items[size_t(i)]);
     if (i < top) before += RowHeight(p.items[size_t(i)]);
   }
   if (total > h) {
-    const double bh = std::max(30.0, h * h / total), by = y + (h - bh) * std::min(1.0, before / (total - h));
-    Fill(c, CGRectMake(x + w + 10, by, 3, bh), White(0.2), 1.5);
+    const double bh = std::max(24.0, h * h / total);
+    const double by = y + (h - bh) * std::min(1.0, before / (total - h));
+    Fill(c, CGRectMake(x + w + 8, y, 2, h), White(0.08));
+    Fill(c, CGRectMake(x + w + 8, by, 2, bh), Accent(0.85));
   }
 }
 
-// Renders the panel, `pw` x `ph` points at `scale` pixels per point.
+// Renders the GTA IV docked in-game radio panel, `pw` x `ph` points at `scale` pixels per point.
 CGImageRef Render(const Snapshot& s, double pw, double ph, double scale) {
   const size_t W = size_t(std::ceil(pw * scale)), H = size_t(std::ceil(ph * scale));
   CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -422,85 +447,104 @@ CGImageRef Render(const Snapshot& s, double pw, double ph, double scale) {
   CGContextScaleCTM(c, scale, -scale);
   CGContextSetShouldSmoothFonts(c, false);
 
-  Fill(c, CGRectMake(0, 0, pw, ph), Rgb(0.055, 0.055, 0.07, 0.94), 18);
-  CGContextSetStrokeColorWithColor(c, White(0.08));
-  CGContextSetLineWidth(c, 1);
-  CGPathRef border = CGPathCreateWithRoundedRect(CGRectMake(0.5, 0.5, pw - 1, ph - 1), 18, 18, nullptr);
-  CGContextAddPath(c, border);
-  CGContextStrokePath(c);
-  CGPathRelease(border);
+  // Sharp GTA IV charcoal panel background + crisp 1px border (zero rounded corners).
+  Fill(c, CGRectMake(0, 0, pw, ph), Rgb(0.035, 0.038, 0.045, 0.86));
 
-  const double pad = 28, left_w = std::min(300.0, pw * 0.3), footer = 44;
-  const double rx = pad + left_w + 32, rw = pw - rx - pad - 14;
-  DrawNowPlaying(c, s, pad, pad, left_w, ph - footer - 8);
-  Fill(c, CGRectMake(pad + left_w + 16, pad, 1, ph - pad - footer), White(0.06));
+  const double pad = 14.0, w = pw - 2 * pad;
+  const double header_h = 40.0, np_h = 72.0, tab_h = 30.0, footer_h = 30.0;
 
-  // Tabs.
-  double tx = rx, ty = pad + 2;
+  // 1. Header bar: "INDEPENDENCE FM" + ON AIR indicator + 2px Liberty City amber rule.
+  Fill(c, CGRectMake(0, 0, pw, header_h), Rgb(0.015, 0.018, 0.022, 0.95));
+  Text(c, "INDEPENDENCE FM", pad, 9, w - 90, Font(20, true, true), White());
+  const std::string air = s.heard ? "ON AIR" : "OFF AIR";
+  const double air_w = TextWidth(air, Font(11.5, true, true));
+  Fill(c, CGRectMake(pw - pad - air_w - 11, 16, 6, 6), s.heard ? OnAirGreen() : White(0.30));
+  Text(c, air, pw - pad, 13, 0, Font(11.5, true, true), s.heard ? OnAirGreen() : White(0.45), 1);
+  Fill(c, CGRectMake(0, header_h - 2, pw, 2), Accent());
+
+  // 2. Compact Now Playing strip.
+  DrawNowPlayingStrip(c, s, pad, header_h, w, np_h);
+
+  // 3. Uppercase condensed tab strip.
+  const double tab_y = header_h + np_h;
+  Fill(c, CGRectMake(0, tab_y, pw, tab_h), Rgb(0.025, 0.028, 0.034, 0.92));
+  const double tab_w = pw / double(kTabs);
   for (int t = 0; t < kTabs; t++) {
     const bool on = t == s.m.tab;
-    const double w = Text(c, kTabNames[t], tx, ty, 0, Font(15, on), on ? White() : White(0.5));
-    if (on) Fill(c, CGRectMake(tx, ty + 26, w, 3), Accent(), 1.5);
-    tx += w + 26;
+    const double tx0 = t * tab_w;
+    if (on) {
+      Fill(c, CGRectMake(tx0, tab_y, tab_w, tab_h), White(0.08));
+      Fill(c, CGRectMake(tx0, tab_y + tab_h - 2, tab_w, 2), Accent());
+    }
+    Text(c, kTabNames[t], tx0 + tab_w / 2.0, tab_y + 8, tab_w - 6, Font(12, true, true),
+         on ? White() : White(0.48), 2);
   }
-  double y = ty + 46;
+  Fill(c, CGRectMake(0, tab_y + tab_h - 1, pw, 1), White(0.10));
+
+  double y = tab_y + tab_h + 4.0;
   const soloist::State& st = s.st;
   const auto& stack = s.m.stack[s.m.tab];
-  std::vector<std::string> lines;
   // Setup comes first: the player, its key, pairing, then the Web API login.
   if (!st.installed && !st.running) {
-    DrawMessage(c, rx, y, rw, "Getting Spotify’s player…",
-                {"The first time, the mod downloads Spotify Soloist (11 MB)", "from Spotify. This takes a few seconds."});
+    DrawMessage(c, pad, y + 8, w, "GETTING SPOTIFY PLAYER…",
+                {"Downloading Spotify Soloist (11 MB).", "This takes a few seconds."});
   } else if (!st.has_key) {
-    DrawMessage(c, rx, y, rw, "Save your Soloist key",
-                {"1. Make a key at developer.spotify.com/dashboard/soloist", "    (with your Premium account).",
-                 "2. In Terminal, in the mod's folder, run:  ./install.sh --key", "3. Paste the key there. It plays here a few seconds later."});
+    DrawMessage(c, pad, y + 8, w, "SAVE YOUR SOLOIST KEY",
+                {"1. Create key at developer.spotify.com/dashboard/soloist",
+                 "2. Run: ./install.sh --key in macIV-spotify-radio",
+                 "3. Paste the key there."});
   } else if (!st.running) {
-    DrawMessage(c, rx, y, rw, "Spotify’s player isn’t running",
-                {st.problem.empty() ? "Starting it…" : st.problem, "Details: ~/Library/Logs/spotify-radio.log"});
+    DrawMessage(c, pad, y + 8, w, "SPOTIFY PLAYER NOT RUNNING",
+                {st.problem.empty() ? "Starting…" : st.problem, "Log: ~/Library/Logs/spotify-radio.log"});
   } else if (!st.logged_in) {
-    DrawMessage(c, rx, y, rw, "Connect your Spotify, once",
-                {"Open Spotify on your phone (or Mac), tap the devices icon,", "and choose “" + std::string(soloist::kDeviceName) + "”.",
-                 "After that it signs in by itself every time."});
+    DrawMessage(c, pad, y + 8, w, "PAIR GTA IV RADIO ONCE",
+                {"Open Spotify on your phone or Mac, tap Devices,",
+                 "and select “" + std::string(soloist::kDeviceName) + "”."});
   } else if (!s.signed_in && s.m.tab != kQueue) {
-    DrawMessage(c, rx, y, rw, "Sign in for search and your library",
-                {s.signin_status.empty() ? "Press Return to sign in to Spotify in your browser." : "Spotify sign-in: " + s.signin_status + "…",
-                 "Come back here when it says you're signed in.",
-                 "(Playback controls on the left work without it.)"});
+    DrawMessage(c, pad, y + 8, w, "SIGN IN FOR SEARCH & LIBRARY",
+                {s.signin_status.empty() ? "Press Return to sign in via browser." : "Sign-in: " + s.signin_status + "…",
+                 "Playback controls still work without it."});
   } else {
     if (s.m.tab == kSearch && stack.size() <= 1) {
-      const CGRect field = CGRectMake(rx - 4, y - 4, rw + 8, 40);
-      Fill(c, field, White(s.m.in_field ? 0.12 : 0.07), 10);
+      const CGRect field = CGRectMake(pad, y + 2, w, 30);
+      Fill(c, field, White(s.m.in_field ? 0.13 : 0.06));
+      CGContextSetStrokeColorWithColor(c, s.m.in_field ? Accent(0.85) : White(0.16));
+      CGContextSetLineWidth(c, 1);
+      CGContextStrokeRect(c, CGRectInset(field, 0.5, 0.5));
       const bool caret = s.m.in_field && std::fmod(Now(), 1.0) < 0.6;
       if (s.m.query.empty()) {
-        Text(c, "Songs, artists, albums or playlists", rx + 10, y + 7, rw - 20, Font(15), White(0.35));
-        if (caret) Fill(c, CGRectMake(rx + 9, y + 6, 2, 20), Accent());
+        Text(c, "Search songs, artists, playlists…", pad + 8, y + 9, w - 16, Font(13), White(0.38));
+        if (caret) Fill(c, CGRectMake(pad + 8, y + 8, 2, 17), Accent());
       } else {
-        const double w = Text(c, s.m.query, rx + 10, y + 7, rw - 24, Font(15), White());
-        if (caret) Fill(c, CGRectMake(rx + 11 + w, y + 6, 2, 20), Accent());
+        const double qw = Text(c, s.m.query, pad + 8, y + 9, w - 18, Font(13), White());
+        if (caret) Fill(c, CGRectMake(pad + 10 + qw, y + 8, 2, 17), Accent());
       }
-      y += 52;
+      y += 38.0;
     } else if (stack.size() > 1) {
       const std::string crumb = std::string(kTabNames[s.m.tab]) + "  ›  ";
-      const double w = Text(c, crumb, rx, y, 0, Font(15), White(0.45));
-      Text(c, s.page.title.empty() ? s.level.title : s.page.title, rx + w, y, rw - w, Font(15, true), White());
-      y += 34;
+      const double cw = Text(c, crumb, pad, y + 4, 0, Font(12, true, true), White(0.45));
+      Text(c, s.page.title.empty() ? s.level.title : s.page.title, pad + cw, y + 4, w - cw,
+           Font(12, true, true), Accent());
+      y += 26.0;
     }
-    DrawList(c, s, rx, y, rw, ph - footer - y - 6);
+    DrawList(c, s, pad, y, w, ph - footer_h - y - 2.0);
   }
 
-  // Footer: the keys.
-  const double fy = ph - footer + 8;
-  Fill(c, CGRectMake(pad, fy - 10, pw - 2 * pad, 1), White(0.06));
-  std::string keys;
-  if (s.m.tab == kSearch && s.m.in_field && stack.size() <= 1)
-    keys = "Type to search    ↓ Results    ←→ Tabs    ` Close";
-  else
-    keys = "↑↓ Select    ⏎ Play / open    ←→ Tabs    Space Pause    [ ] Prev / next    "
-           "G Radio    S Shuffle    R Repeat    Q Queue    ⌫ Back    ` Close";
-  Text(c, keys, pad, fy + 4, pw - 2 * pad - 180, Font(12), White(0.4));
-  if (!s.m.note.empty() && Now() < s.m.note_until)
-    Text(c, s.m.note, pw - pad, fy + 3, 180, Font(13, true), Accent(), 1);
+  // 4. Bottom GTA IV control legend bar.
+  const double fy = ph - footer_h;
+  Fill(c, CGRectMake(0, fy, pw, footer_h), Rgb(0.015, 0.018, 0.022, 0.95));
+  Fill(c, CGRectMake(0, fy, pw, 1), White(0.12));
+  const bool show_note = !s.m.note.empty() && Now() < s.m.note_until;
+  const char* legend = (s.m.tab == kSearch && s.m.in_field && stack.size() <= 1)
+                           ? "TYPE SEARCH   ↓ LIST   ←→ TABS   ` CLOSE"
+                           : "↵ PLAY  SPC PAUSE  G RADIO  Q QUEUE  [ ] SKIP  ` CLOSE";
+  Text(c, legend, pad, fy + 9, show_note ? w - 115 : w, Font(10.5, true, true), White(0.55));
+  if (show_note) Text(c, s.m.note, pw - pad, fy + 8, 110, Font(11.5, true, true), Accent(), 1);
+
+  // Outer crisp 1px HUD border.
+  CGContextSetStrokeColorWithColor(c, White(0.18));
+  CGContextSetLineWidth(c, 1);
+  CGContextStrokeRect(c, CGRectMake(0.5, 0.5, pw - 1, ph - 1));
 
   CGImageRef img = CGBitmapContextCreateImage(c);
   CGContextRelease(c);
@@ -558,15 +602,14 @@ bool EnsureHost(SDL_WindowID id) {
     g_host.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
     g_window.contentView = g_host;
     g_dim = [CALayer layer];
-    g_dim.backgroundColor = CGColorCreateSRGB(0, 0, 0, 0.35);
+    // No full-screen dim curtain: keep the live GTA IV world bright and visible
+    // around the docked in-game radio panel.
+    g_dim.backgroundColor = CGColorCreateSRGB(0, 0, 0, 0.0);
     g_dim.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     g_dim.frame = g_host.layer.bounds;
     g_panel = [CALayer layer];
     g_panel.contentsGravity = kCAGravityResize;
-    g_panel.shadowColor = CGColorGetConstantColor(kCGColorBlack);
-    g_panel.shadowOpacity = 0.5;
-    g_panel.shadowRadius = 30;
-    g_panel.shadowOffset = CGSizeMake(0, -8);
+    g_panel.shadowOpacity = 0.0;
     [g_host.layer addSublayer:g_dim];
     [g_host.layer addSublayer:g_panel];
     Log("overlay: ready over the game's window\n");
@@ -587,9 +630,18 @@ void ShowWindow(bool show) {
   }
 }
 
+// Docked top-left like GTA IV's pause/radio menu & GTA V's Interaction Menu:
+// keeps center/right gameplay completely open and clears the bottom-left radar.
 CGRect PanelRect(CGSize view) {
-  const double w = std::min(1120.0, view.width - 80), h = std::min(680.0, view.height - 80);
-  return CGRectMake(std::round((view.width - w) / 2), std::round((view.height - h) / 2), w, h);
+  const double margin_x = 26.0;
+  const double margin_top = 26.0;
+  const double radar_clearance = 210.0;
+  const double w = std::clamp(view.width * 0.31, 390.0, 456.0);
+  const double max_h = std::max(320.0, view.height - margin_top - radar_clearance);
+  const double h = std::min(560.0, max_h);
+  // Core Animation origin is bottom-left.
+  const double y = std::max(radar_clearance, view.height - margin_top - h);
+  return CGRectMake(std::round(margin_x), std::round(y), std::round(w), std::round(h));
 }
 
 uint64_t Mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001B3ull; }
@@ -653,19 +705,15 @@ void RequestRender(bool force = false) {
         std::lock_guard<std::mutex> l(g_mu);
         Level& cur = Cur(g_m);
         const bool focus = !(g_m.tab == kSearch && g_m.in_field && g_m.stack[kSearch].size() <= 1);
-        if (cur.key == s.level.key) cur.top = TopFor(s.page, cur.top, focus ? cur.sel : -1, r.size.height - 200);
+        if (cur.key == s.level.key) cur.top = TopFor(s.page, cur.top, focus ? cur.sel : -1, r.size.height - 178);
       }
       dispatch_async(dispatch_get_main_queue(), ^{
         if (g_panel && img && g_open.load()) {
           [CATransaction begin];
           [CATransaction setDisableActions:YES];
-          // Core Animation's y is upwards: the rect is centred, so it holds.
           g_panel.frame = r;
           g_panel.contentsScale = scale;
           g_panel.contents = (__bridge id)img;
-          CGPathRef shadow = CGPathCreateWithRoundedRect(CGRectMake(0, 0, r.size.width, r.size.height), 18, 18, nullptr);
-          g_panel.shadowPath = shadow;
-          CGPathRelease(shadow);
           [CATransaction commit];
         }
         NoteViewSize();
@@ -1027,6 +1075,59 @@ bool SDLCALL Filter(void* /*data*/, SDL_Event* e) {
       }
       RequestRender();
       return false;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+      if (!open) return true;
+      {
+        bool close = false;
+        {
+          std::lock_guard<std::mutex> l(g_mu);
+          Model& m = g_m;
+          Level& lv = Cur(m);
+          const spotify_web::Page page = PageOf(lv);
+          auto selected = [&]() -> const Item* {
+            return lv.sel >= 0 && lv.sel < int(page.items.size()) ? &page.items[size_t(lv.sel)] : nullptr;
+          };
+          switch (e->gbutton.button) {
+            case SDL_GAMEPAD_BUTTON_DPAD_UP:    Move(m, -1); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN:  Move(m, 1); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT:  SwitchTab(m, -1); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: SwitchTab(m, 1); break;
+            case SDL_GAMEPAD_BUTTON_SOUTH:      Activate(m); break;  // PS4 Cross
+            case SDL_GAMEPAD_BUTTON_EAST:                            // PS4 Circle
+              if (m.stack[m.tab].size() > 1) Back(m);
+              else close = true;
+              break;
+            case SDL_GAMEPAD_BUTTON_WEST: {                          // PS4 Square: Play/Pause
+              const bool pause = soloist::Get().Playing();
+              spotify_radio::NoteUserPaused(pause);
+              pause ? soloist::Pause() : soloist::Play();
+              break;
+            }
+            case SDL_GAMEPAD_BUTTON_NORTH:                           // PS4 Triangle: Song Radio
+              if (const Item* it = selected(); it && it->kind != Item::Heading && !it->uri.empty()) {
+                spotify_radio::NoteUserPaused(false);
+                soloist::Radio(it->uri);
+                Note(m, "SONG RADIO");
+              }
+              break;
+            case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:                   // L1: Prev
+              spotify_radio::NoteUserPaused(false);
+              soloist::Prev();
+              break;
+            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:                  // R1: Next
+              spotify_radio::NoteUserPaused(false);
+              soloist::Next();
+              break;
+            default: break;
+          }
+          m.version++;
+        }
+        if (close) SetOpen(false, 0);
+        else { LoadCurrent(); RequestRender(); }
+      }
+      return false;
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+      return !open;
     default:
       return true;
   }
