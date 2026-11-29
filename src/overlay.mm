@@ -16,6 +16,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include <SDL3/SDL.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -580,8 +581,19 @@ NSPanel* g_window = nil;   // ours, over it while open
 // again) makes macOS composite the game's frames instead of showing them
 // directly, which costs GPU time every frame.
 bool EnsureHost(SDL_WindowID id) {
-  NSWindow* game = WindowFor(id);
+  NSWindow* game = id ? WindowFor(id) : nil;
   if (!game) game = g_game;
+  if (!game) {
+    int n = 0;
+    if (SDL_Window** wins = SDL_GetWindows(&n)) {
+      for (int i = 0; i < n && !game; i++) {
+        void* p = SDL_GetPointerProperty(SDL_GetWindowProperties(wins[i]),
+                                         SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+        if (p) game = (__bridge NSWindow*)p;
+      }
+      SDL_free(wins);
+    }
+  }
   if (!game) return false;
   g_game = game;
   if (!g_window) {
@@ -769,6 +781,15 @@ void LoadCurrent() {
   if (!key.empty() && key != "queue" && spotify_web::SignedIn()) spotify_web::Request(key);
 }
 
+// Suppress D-pad (0x000F), L1/R1 (0x0300), and face buttons (0xF000) from
+// GTA IV's XInput polling while the radio panel is open, keeping sticks and
+// R2/L2 triggers live so you can still steer and drive.
+void SuppressGamepadButtons(bool suppress) {
+  using Fn = void (*)(uint16_t);
+  static Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "RecompSetGamepadButtonMask"));
+  if (fn) fn(suppress ? 0xF30Fu : 0u);
+}
+
 void SetOpen(bool open, SDL_WindowID window) {
   if (open && !EnsureHost(window)) {
     Log("overlay: no window to draw on\n");
@@ -776,6 +797,7 @@ void SetOpen(bool open, SDL_WindowID window) {
   }
   if (!g_host) return;
   g_open.store(open);
+  SuppressGamepadButtons(open);
   spotify_radio::HoldPlayback(open);
   {
     std::lock_guard<std::mutex> l(g_mu);
@@ -1076,6 +1098,13 @@ bool SDLCALL Filter(void* /*data*/, SDL_Event* e) {
       RequestRender();
       return false;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+      // PS4 Touchpad click toggles the radio panel anytime (unused by GTA IV).
+      if (e->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
+        @autoreleasepool {
+          SetOpen(!open, 0);
+        }
+        return false;
+      }
       if (!open) return true;
       {
         bool close = false;
