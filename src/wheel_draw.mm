@@ -245,11 +245,11 @@ CGImageRef Render(const View& v, double w, double h, double scale) {
     CGContextRelease(c);
     return img;
   }
-  // Compact GTA V proportions: fits cleanly inside a ~460x460 pt centered
-  // overlay (or ~46% of screen height when rendered onto a full-screen preview).
-  const double R = std::min(std::min(w, h) * 0.45, 215.0);  // outer radius (~430 pt max diameter)
-  const double r = R * 0.49;                                // inner radius
-  const double gap = std::max(4.0, R * 0.024), cut = R * 0.036;
+  // Readable GTA V proportions for 13"+ displays (~62% of screen height inside
+  // the centered 600x600 pt transparent overlay, no squinting).
+  const double R = std::min(std::min(w, h) * 0.46, 280.0);  // outer radius (~560 pt max diameter)
+  const double r = R * 0.48;                                // inner radius
+  const double gap = std::max(4.5, R * 0.022), cut = R * 0.034;
   const double span = 2 * M_PI / n;
 
   for (int i = 0; i < n; i++) {
@@ -323,13 +323,15 @@ CGImageRef Render(const View& v, double w, double h, double scale) {
       TextCentred(c, sub, o.x, o.y - nsize * 0.40 - gsize * 2.1, Font(gsize * 1.15, false), Color(kDim), text_w);
   }
   if (v.pages > 1) {
-    // Page dots under the hub text.
-    const double d = std::max(5.0, R * 0.014), step = d * 2.4;
-    const double x0 = o.x - step * (v.pages - 1) / 2, y = o.y - hr * 0.70;
+    // Page dots + subtle R1 page hint under the hub text.
+    const double d = std::max(5.5, R * 0.020), step = d * 2.5;
+    const double x0 = o.x - step * (v.pages - 1) / 2, y = o.y - hr * 0.62;
     for (int i = 0; i < v.pages; i++) {
       CGContextSetFillColorWithColor(c, i == v.page ? Color(accent) : Color({1, 1, 1, 1}, 0.30));
       CGContextFillEllipseInRect(c, CGRectMake(x0 + i * step - d / 2, y - d / 2, d, d));
     }
+    const std::string hint = "R1  PAGE " + std::to_string(v.page + 1) + "/" + std::to_string(v.pages);
+    TextCentred(c, hint, o.x, y - d * 2.4, Font(std::max(10.0, R * 0.034), true), Color(kDim, 0.85), text_w, 0.8);
   }
 
   CGImageRef img = CGBitmapContextCreateImage(c);

@@ -44,12 +44,12 @@ uint64_t g_version = 0;
 std::atomic<bool> g_shown{false};
 std::atomic<bool> g_rendering{false};
 std::atomic<uint64_t> g_drawn{0};
-CGSize g_size = CGSizeMake(460, 460);
+CGSize g_size = CGSizeMake(600, 600);
 double g_scale = 2;
 
 NSRect WheelFrameFor(NSWindow* game) {
   const NSRect gf = game.frame;
-  const CGFloat side = std::floor(std::min<CGFloat>(std::min(gf.size.width, gf.size.height) * 0.56, 480.0));
+  const CGFloat side = std::floor(std::min<CGFloat>(std::min(gf.size.width, gf.size.height) * 0.68, 600.0));
   return NSMakeRect(std::floor(gf.origin.x + (gf.size.width - side) * 0.5),
                     std::floor(gf.origin.y + (gf.size.height - side) * 0.5), side, side);
 }
