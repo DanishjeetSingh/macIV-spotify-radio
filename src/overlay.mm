@@ -920,6 +920,7 @@ void OnKey(const SDL_KeyboardEvent& k) {
     } else if (key == SDLK_BACKSPACE) {
       Back(m);
     } else if (key == SDLK_SPACE) {
+      spotify_radio::NoteUserPlayPause();
       soloist::Get().Playing() ? soloist::Pause() : soloist::Play();
     } else if (key == SDLK_RIGHTBRACKET || key == SDLK_N) {
       soloist::Next();

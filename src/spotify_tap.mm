@@ -278,6 +278,7 @@ bool RadioOn() {
 
 constexpr auto kPauseAfter = std::chrono::seconds(10);
 std::atomic<bool> g_hold{false};
+std::atomic<uint64_t> g_user_play_pause{0};  // bumped by NoteUserPlayPause
 
 // ---- What the player is playing -----------------------------------------------------
 
@@ -302,8 +303,13 @@ void FollowLoop() {
   using Clock = std::chrono::steady_clock;
   bool was_on = false, logged_off = true;
   Clock::time_point off_since = Clock::now(), unheard_since{}, next_tick{}, next_retry{},
-                    next_capture_check{};
+                    next_capture_check{}, next_nudge{}, last_rebuild{};
   int retries = 0;
+  // The player started playing since the radio came on (or you chose to
+  // pause it); until then a "play" that went missing is sent again.
+  bool started = true;
+  int nudges = 0, last_pid = 0, stalled = 0;
+  uint64_t seen_user = 0, last_published = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const auto now = Clock::now();
@@ -326,11 +332,19 @@ void FollowLoop() {
           const bool rate_changed = GetProp(s.tap, kAudioTapPropertyFormat, sizeof fmt, &fmt) == noErr &&
                                     fmt.mSampleRate > 0 && fmt.mSampleRate != s.in_rate;
           const bool procs_changed = PlayerProcesses() != s.procs;
-          if (rate_changed || procs_changed) {
+          // The capture stopped delivering while the player plays (an output
+          // device change can do that): two checks in a row, then rebuild.
+          const uint64_t pub = s.published.load(std::memory_order_relaxed);
+          stalled = soloist::Get().status == "playing" && pub == last_published ? stalled + 1 : 0;
+          last_published = pub;
+          const bool stuck = stalled >= 2 && now - last_rebuild > std::chrono::seconds(10);
+          if (rate_changed || procs_changed || stuck) {
             Log("the player's audio changed (%s); capturing it again\n",
-                rate_changed ? "sample rate" : "restarted");
+                rate_changed ? "sample rate" : procs_changed ? "restarted" : "no audio for 2 s");
             StopLocked(s);
             StartLocked(s);
+            stalled = 0;
+            last_rebuild = now;
           }
         } else if (now >= next_retry) {
           // Not capturing yet (the player is starting, no permission yet):
@@ -348,7 +362,36 @@ void FollowLoop() {
       }
     }
     const soloist::State st = soloist::Get();
-    if (on && !was_on && st.logged_in) soloist::Play();
+    const uint64_t user = g_user_play_pause.load();
+    if (on && !was_on) {
+      started = st.Playing();
+      nudges = 0;
+      next_nudge = now + std::chrono::seconds(3);
+      seen_user = user;
+      if (st.logged_in) soloist::Play();
+    }
+    // A restarted player comes back paused: the radio plays it again.
+    if (const int pid = soloist::Pid(); pid != last_pid) {
+      last_pid = pid;
+      if (pid > 0) {
+        started = false;
+        nudges = 0;
+        next_nudge = now + std::chrono::seconds(3);
+      }
+    }
+    if (st.Playing() || user != seen_user) started = true;
+    seen_user = user;
+    // The radio is on and the player still is not playing (the "play" was
+    // lost, it was not signed in yet, it lost being the active device):
+    // ask again, a few times.
+    if (on && !started && st.logged_in && nudges < 5 && now >= next_nudge) {
+      Log("radio on but the player is %s; asking it to play again\n",
+          st.status.empty() ? "not ready" : st.status.c_str());
+      if (!st.active) soloist::Activate();
+      soloist::Play();
+      nudges++;
+      next_nudge = now + std::chrono::seconds(4);
+    }
     if (!on && was_on) off_since = now;
     const bool settled_off = !on && now - off_since > std::chrono::seconds(1);
     if (on && logged_off) {
@@ -436,6 +479,8 @@ bool RadioHeard() { return RadioOn(); }
 float Gain() { return g_gain.load(std::memory_order_relaxed); }
 
 void HoldPlayback(bool hold) { g_hold.store(hold); }
+
+void NoteUserPlayPause() { g_user_play_pause.fetch_add(1); }
 
 // The radio's previous button goes back a song, not to the start of this one
 // (the player's "previous" past the first seconds restarts the song).

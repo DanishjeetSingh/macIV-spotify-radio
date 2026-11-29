@@ -257,6 +257,10 @@ void ApplyOptions(State& s, NSDictionary* o) {
 
 void Send(NSDictionary* cmd);
 
+// A new connection to the player: it is asked for its state again once it
+// says it is signed in (also after a reconnect, when nothing else changed).
+std::atomic<bool> g_fresh_connection{false};
+
 void HandleEvent(NSDictionary* m) {
   const std::string type = S(m[@"type"]);
   if (type == "auth_state") {
@@ -266,8 +270,9 @@ void HandleEvent(NSDictionary* m) {
       s.active = B(m[@"is_active"]);
       s.device_name = S(m[@"device_name"]);
     });
-    if (Get().logged_in != was) {
-      Log("soloist: %s\n", Get().logged_in ? "signed in" : "not paired yet");
+    const bool fresh = g_fresh_connection.exchange(false);
+    if (Get().logged_in != was) Log("soloist: %s\n", Get().logged_in ? "signed in" : "not paired yet");
+    if (Get().logged_in != was || fresh) {
       if (Get().logged_in) {  // what it plays, now that it can say
         Send(@{@"command" : @"get_state"});
         Send(@{@"command" : @"get_queue", @"limit" : @20});
@@ -363,6 +368,7 @@ bool Connect(int port) {
       g_ws = t;
     }
     g_ws_up.store(true);
+    g_fresh_connection.store(true);
     [t resume];
     Receive(t);
     Send(@{@"command" : @"get_auth_state"});  // the rest once it is signed in
@@ -498,6 +504,7 @@ void Loop() {
       if (port && !g_ws_up.load()) {
         std::this_thread::sleep_for(1s);
         if (waitpid(sh, &status, WNOHANG) == sh) break;
+        Log("soloist: the connection to the player dropped; reconnecting\n");
         Connect(port);
       }
       std::this_thread::sleep_for(500ms);

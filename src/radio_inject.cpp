@@ -182,6 +182,7 @@ struct Stream {
   uint32_t slot = 0, flags = 0;
   std::vector<Voice> voices;  // voices[0] is a left one, the reference
   bool writing = false, warned = false;
+  Clock::time_point lost_at{};  // writing stopped because the voices changed
   int64_t offset = 0, last_abs = -1;
   Clock::time_point next_lookup{}, moved{}, report{}, unplayed_since{};
   uint64_t written = 0, late = 0, relocks = 0;
@@ -372,7 +373,12 @@ bool WriteVoice(Stream& s, Voice& x, int64_t w, float gain, std::vector<int16_t>
 }
 
 void Lost(Stream& s, const char* why) {
-  if (s.writing && spotify_radio::Verbose()) Log("radio: %s: %s\n", s.track.c_str(), why);
+  if (s.writing) {
+    if (spotify_radio::Verbose()) Log("radio: %s: %s\n", s.track.c_str(), why);
+    s.lost_at = Clock::now();
+  }
+  // Look for the new voices right away: until then the radio plays silence.
+  s.next_lookup = {};
   s.voices.clear();
   s.writing = false;
   s.playing.store(false);
@@ -395,7 +401,7 @@ void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono)
 
   if (s.voices.empty()) {
     if (!s.user_track.load() || now < s.next_lookup) return;
-    s.next_lookup = now + std::chrono::milliseconds(500);
+    s.next_lookup = now + std::chrono::milliseconds(100);
     if (!FindVoices(s)) return;
   }
   Voice& L = s.voices[0];
@@ -421,7 +427,12 @@ void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono)
     s.writing = true;
     s.playing.store(true);
     s.report = now;
-    Log("radio: %s: playing Spotify live (%zu voices)\n", s.track.c_str(), s.voices.size());
+    if (s.lost_at != Clock::time_point{} && now - s.lost_at < std::chrono::seconds(5))
+      Log("radio: %s: the radio's voices changed; back after %lld ms\n", s.track.c_str(),
+          (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - s.lost_at).count());
+    else
+      Log("radio: %s: playing Spotify live (%zu voices)\n", s.track.c_str(), s.voices.size());
+    s.lost_at = {};
     Arrived(s);
   }
   // Away from the planned distance behind live (the game was paused, the
@@ -434,11 +445,17 @@ void Update(Stream& s, std::vector<int16_t>& stereo, std::vector<int16_t>& mono)
   const float gain = spotify_radio::Gain();
   for (Voice& x : s.voices)
     if (x.abs >= 0 && !WriteVoice(s, x, w, gain, stereo, mono)) return Lost(s, "the radio's voices stopped");
-  if (spotify_radio::Verbose() && now - s.report > std::chrono::seconds(10)) {
+  // Every 10 s with SPOTIFY_RADIO_LOG=1; otherwise only when the writer fell
+  // behind the radio (a gap you would hear).
+  if (now - s.report > std::chrono::seconds(10) &&
+      (spotify_radio::Verbose() || s.late > uint64_t(kRate / 50))) {
     s.report = now;
     Log("radio: %s: %.2f s behind Spotify, wrote %.1f s, %.2f s late, %llu relock(s)\n",
         s.track.c_str(), double(w - (L.abs + s.offset)) / kRate, double(s.written) / kRate,
         double(s.late) / kRate, (unsigned long long)s.relocks);
+    s.written = s.late = s.relocks = 0;
+  } else if (now - s.report > std::chrono::seconds(10)) {
+    s.report = now;
     s.written = s.late = s.relocks = 0;
   }
 }
@@ -650,8 +667,9 @@ void SnapExposure(Exposure& e) {
 }
 
 void WriterLoop() {
-  // Not above the game's own threads: the 160 ms of slack covers a late wake.
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+  // The game's own level: a few small copies every 10 ms, which must not wait
+  // behind its busy threads (more than 160 ms late is a gap you hear).
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   // Started when the library loads: wait for the game's memory.
   while (!recomp::g_proc || !recomp::g_proc->mem.base())
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
