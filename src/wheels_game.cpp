@@ -411,7 +411,7 @@ std::string NowPlaying(const Station& st) {
 constexpr auto kHold = std::chrono::milliseconds(200);   // snappy GTA V hold threshold
 constexpr auto kTap = std::chrono::milliseconds(110);    // a tap passed on to the game
 constexpr auto kPreview = std::chrono::milliseconds(1500);  // RadioPreviewDelayMs
-constexpr float kWeaponSlowMo = 0.35f, kRadioSlowMo = 0.5f;  // RadioSlowMotionScale 0.50
+constexpr float kWeaponSlowMo = 0.20f, kRadioSlowMo = 0.25f;  // GTA V slow-mo while choosing
 // GTA V PS4 controls: Hold L1 on foot = Weapon Wheel, Hold D-pad Left in vehicle = Radio Wheel
 // (leaving L1 free for drive-by shooting and D-pad Right free for next station / Spotify skip).
 constexpr uint16_t kL1 = 0x0100, kR1 = 0x0200, kDpadLeft = 0x0004, kDpadRight = 0x0008;
@@ -712,6 +712,8 @@ void Hook(void* vctx, uint8_t* pad) {
         Close(n, true);
         break;
       }
+      // Keep slow-mo active in case a game/mission tick resets time scale mid-wheel.
+      n.Call(kSetTimeScale, {FloatBits(g.kind == wheel_draw::kWeapons ? kWeaponSlowMo : kRadioSlowMo)});
       const int count = int(g.view.slices.size());
       int aim = -1;
       if (g.source == Source::kPad) {

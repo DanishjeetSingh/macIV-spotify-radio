@@ -237,28 +237,19 @@ CGImageRef Render(const View& v, double w, double h, double scale) {
   const Rgba accent = Accent(v);
   const CGPoint o = CGPointMake(w / 2, h / 2);
 
-  // The wash: near-black over everything, darker toward the edges.
-  CGContextSetFillColorWithColor(c, Color({0.0, 0.0, 0.01, 0.34}));
-  CGContextFillRect(c, CGRectMake(0, 0, w, h));
-  {
-    const CGFloat comps[] = {0, 0, 0, 0, 0, 0, 0, 0.55};
-    const CGFloat locs[] = {0.35, 1};
-    CGColorSpaceRef gcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGGradientRef g = CGGradientCreateWithColorComponents(gcs, comps, locs, 2);
-    CGContextDrawRadialGradient(c, g, o, 0, o, std::hypot(w, h) / 2, kCGGradientDrawsAfterEndLocation);
-    CGGradientRelease(g);
-    CGColorSpaceRelease(gcs);
-  }
-
+  // Transparent GTA V-style floating overlay: no fullscreen dark wash or
+  // vignette so the live slow-mo game stays completely visible behind the wheel.
   const int n = int(v.slices.size());
   if (n == 0) {
     CGImageRef img = CGBitmapContextCreateImage(c);
     CGContextRelease(c);
     return img;
   }
-  const double R = std::min(std::min(w, h) * 0.40, 400.0);  // outer radius
-  const double r = R * 0.50;                                  // inner radius
-  const double gap = std::max(5.0, R * 0.022), cut = R * 0.035;
+  // Compact GTA V proportions: fits cleanly inside a ~460x460 pt centered
+  // overlay (or ~46% of screen height when rendered onto a full-screen preview).
+  const double R = std::min(std::min(w, h) * 0.45, 215.0);  // outer radius (~430 pt max diameter)
+  const double r = R * 0.49;                                // inner radius
+  const double gap = std::max(4.0, R * 0.024), cut = R * 0.036;
   const double span = 2 * M_PI / n;
 
   for (int i = 0; i < n; i++) {

@@ -10,7 +10,9 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 
 #include "spotify_tap.h"
@@ -34,7 +36,6 @@ namespace {
 
 NSWindow* g_game = nil;
 NSPanel* g_window = nil;
-NSVisualEffectView* g_blur = nil;
 CALayer* g_layer = nil;
 
 std::mutex g_mu;
@@ -43,8 +44,15 @@ uint64_t g_version = 0;
 std::atomic<bool> g_shown{false};
 std::atomic<bool> g_rendering{false};
 std::atomic<uint64_t> g_drawn{0};
-CGSize g_size = CGSizeMake(1440, 900);
+CGSize g_size = CGSizeMake(460, 460);
 double g_scale = 2;
+
+NSRect WheelFrameFor(NSWindow* game) {
+  const NSRect gf = game.frame;
+  const CGFloat side = std::floor(std::min<CGFloat>(std::min(gf.size.width, gf.size.height) * 0.56, 480.0));
+  return NSMakeRect(std::floor(gf.origin.x + (gf.size.width - side) * 0.5),
+                    std::floor(gf.origin.y + (gf.size.height - side) * 0.5), side, side);
+}
 
 dispatch_queue_t Queue() {
   static dispatch_queue_t q = dispatch_queue_create("spotify-radio.wheels", DISPATCH_QUEUE_SERIAL);
@@ -68,7 +76,8 @@ bool EnsureWindow() {
   NSWindow* game = GameWindow();
   if (!game) return false;
   if (g_window) return true;
-  g_window = [[NSPanel alloc] initWithContentRect:game.frame
+  const NSRect wf = WheelFrameFor(game);
+  g_window = [[NSPanel alloc] initWithContentRect:wf
                                         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                           backing:NSBackingStoreBuffered
                                             defer:YES];
@@ -79,27 +88,16 @@ bool EnsureWindow() {
   g_window.releasedWhenClosed = NO;
   g_window.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle |
                                 NSWindowCollectionBehaviorTransient;
-  NSView* root = [[SRWheelView alloc] initWithFrame:NSMakeRect(0, 0, game.frame.size.width, game.frame.size.height)];
+  NSView* root = [[SRWheelView alloc] initWithFrame:NSMakeRect(0, 0, wf.size.width, wf.size.height)];
   root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   root.wantsLayer = YES;
   g_window.contentView = root;
-  g_blur = [[NSVisualEffectView alloc] initWithFrame:root.bounds];
-  g_blur.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-  g_blur.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-  g_blur.material = NSVisualEffectMaterialFullScreenUI;
-  g_blur.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-  g_blur.state = NSVisualEffectStateActive;
-  [root addSubview:g_blur];
-  NSView* top = [[SRWheelView alloc] initWithFrame:root.bounds];
-  top.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-  top.wantsLayer = YES;
-  [root addSubview:top];
   g_layer = [CALayer layer];
   g_layer.contentsGravity = kCAGravityResize;
-  g_layer.frame = top.layer.bounds;
+  g_layer.frame = root.layer.bounds;
   g_layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-  [top.layer addSublayer:g_layer];
-  Log("wheels: ready over the game's window\n");
+  [root.layer addSublayer:g_layer];
+  Log("wheels: transparent GTA V overlay ready (%.0fx%.0f pt)\n", wf.size.width, wf.size.height);
   return true;
 }
 
@@ -165,7 +163,7 @@ void ShowView(const wheel_draw::View& v) {
     @autoreleasepool {
       if (!g_shown.load()) {
         if (!EnsureWindow()) return;
-        [g_window setFrame:g_game.frame display:NO];
+        [g_window setFrame:WheelFrameFor(g_game) display:NO];
         NoteSize();
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
