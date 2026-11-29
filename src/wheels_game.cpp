@@ -422,14 +422,14 @@ std::string NowPlaying(const Station& st) {
 
 // ---- The state machine (game thread) -----------------------------------------------------------
 
-constexpr auto kHold = std::chrono::milliseconds(180);      // snappy unified L1 hold threshold
-constexpr auto kTap = std::chrono::milliseconds(110);       // a tap passed on to the game (on foot)
-constexpr auto kDoubleTap = std::chrono::milliseconds(350); // double-tap & hold L1 in car = drive-by shoot
+constexpr auto kHold = std::chrono::milliseconds(180);      // snappy GTA V hold threshold
+constexpr auto kTap = std::chrono::milliseconds(110);       // on-foot L1 tap passed to GTA IV
 constexpr auto kPreview = std::chrono::milliseconds(1500);  // RadioPreviewDelayMs
 constexpr float kWeaponSlowMo = 0.20f, kRadioSlowMo = 0.25f;  // GTA V slow-mo while choosing
-// Unified L1 controls: Hold L1 on foot = Weapon Wheel, Hold L1 in car = Radio Wheel
-// (double-tap & hold L1 in car = drive-by shooting). In a car, D-pad Left/Right
-// taps immediately skip Spotify tracks (Prev / Next) instead of changing stations.
+// Official GTA V PS4 controls:
+// - On foot: Hold L1 = Weapon Wheel (quick tap L1 = GTA IV pickup/context)
+// - In vehicle: Hold D-pad Left = Radio Wheel (L1/R1 flip pages while open),
+//   L1 stays 100% native drive-by shoot, Tap D-pad Left / Right = Prev / Next Spotify song.
 constexpr uint16_t kL1 = 0x0100, kR1 = 0x0200, kDpadLeft = 0x0004, kDpadRight = 0x0008;
 
 enum class Source { kNone, kPad, kKeyboard };
@@ -448,10 +448,7 @@ struct State {
   int hovered = -1;
   int page = 0;
   bool rb_prev = false, lb_prev = false;
-  bool dpad_l_prev = false, dpad_r_prev = false;
-  bool dpad_car_suppress = false;
-  bool driveby_pass = false;
-  Clock::time_point last_car_l1_tap{};
+  bool dpad_r_suppress = false;
   int episode = 0;
   Loadout loadout;
   View view;
@@ -534,8 +531,6 @@ void Open(Natives& n, const Player& p, wheel_draw::Kind kind) {
   g_wheel.store(0);
   g.rb_prev = (g.prev_buttons & kR1) != 0;
   g.lb_prev = (g.prev_buttons & kL1) != 0;
-  g.dpad_l_prev = (g.prev_buttons & kDpadLeft) != 0;
-  g.dpad_r_prev = (g.prev_buttons & kDpadRight) != 0;
   g.previewed = false;
   g.hovered_at = Clock::now();
   if (kind == wheel_draw::kWeapons) {
@@ -649,8 +644,7 @@ void Hook(void* vctx, uint8_t* pad) {
       g.source = Source::kNone;
     }
     g.tap_bits = 0;
-    g.dpad_car_suppress = false;
-    g.driveby_pass = false;
+    g.dpad_r_suppress = false;
     g.prev_buttons = buttons;
     g.prev_tab = tab;
     busy = false;
@@ -662,67 +656,61 @@ void Hook(void* vctx, uint8_t* pad) {
   g.prev_tab = tab;
   uint16_t hide = 0;  // buttons the game must not see this time
 
-  if (g.driveby_pass) {
-    if (!(buttons & kL1)) g.driveby_pass = false;
-  }
-
   // The wheel's own button for the source that opened it (or is opening it).
   auto button_down = [&]() {
     if (g.source == Source::kKeyboard) return tab;
-    return (buttons & kL1) != 0;
+    return (buttons & (g.kind == wheel_draw::kWeapons ? kL1 : kDpadLeft)) != 0;
   };
 
   switch (g.phase) {
     case Phase::kClosed: {
-      // In a vehicle: single press of D-pad Left / Right skips Spotify tracks
-      // immediately (no long hold, no GTA IV radio station cycling).
-      if (!(buttons & (kDpadLeft | kDpadRight))) {
-        g.dpad_car_suppress = false;
-      }
-      if (pressed & (kDpadLeft | kDpadRight)) {
+      // In a vehicle: quick press of D-pad Right immediately skips to Next Spotify song
+      // (suppressing GTA IV station switching); D-pad Left quick tap skips Prev (below)
+      // and Hold D-pad Left opens the Radio Wheel (official GTA V PS4 mapping).
+      if (!(buttons & kDpadRight)) g.dpad_r_suppress = false;
+      if (pressed & kDpadRight) {
         Player p = GetPlayer(n);
         if (Free(n, p) && InCar(n, p) && RadioTakesInput()) {
-          g.dpad_car_suppress = true;
+          g.dpad_r_suppress = true;
           if (OnUserStation()) {
             spotify_radio::NoteUserPaused(false);
-            if (pressed & kDpadLeft) soloist::Prev();
-            else if (pressed & kDpadRight) soloist::Next();
+            soloist::Next();
           }
         }
       }
-      if (g.dpad_car_suppress && (buttons & (kDpadLeft | kDpadRight))) {
-        hide |= kDpadLeft | kDpadRight;
-      }
+      if (g.dpad_r_suppress && (buttons & kDpadRight)) hide |= kDpadRight;
 
       Source src = Source::kNone;
+      wheel_draw::Kind kind = wheel_draw::kWeapons;
       if (tab_pressed) {
         src = Source::kKeyboard;
-      } else if ((pressed & kL1) && !g.driveby_pass) {
+      } else if (pressed & kL1) {
         src = Source::kPad;
+        kind = wheel_draw::kWeapons;
+      } else if (pressed & kDpadLeft) {
+        src = Source::kPad;
+        kind = wheel_draw::kRadio;
       }
       if (src == Source::kNone) break;
       Player p = GetPlayer(n);
       if (!Free(n, p)) break;
       const bool car = InCar(n, p);
-      if (src == Source::kPad && car) {
-        // Double-tap & hold L1 in a car passes L1 to GTA IV for drive-by shooting.
-        if (g.last_car_l1_tap != Clock::time_point{} && (now - g.last_car_l1_tap) <= kDoubleTap) {
-          g.last_car_l1_tap = {};
-          g.driveby_pass = true;
-          break;
-        }
+      if (src == Source::kKeyboard) {
+        kind = car ? wheel_draw::kRadio : wheel_draw::kWeapons;
       }
-      const wheel_draw::Kind kind = car ? wheel_draw::kRadio : wheel_draw::kWeapons;
+      // Weapons on foot (Hold L1; L1 stays 100% native drive-by in a car),
+      // Radio in a car (Hold D-pad Left; quick tap skips Prev Spotify song).
+      if ((kind == wheel_draw::kWeapons) == car) break;
       if (kind == wheel_draw::kRadio && !RadioTakesInput()) break;
       g.phase = Phase::kPending;
       g.kind = kind;
       g.source = src;
       g.pressed = now;
-      if (src == Source::kPad) hide |= kL1;
+      if (src == Source::kPad) hide |= kind == wheel_draw::kWeapons ? kL1 : kDpadLeft;
       break;
     }
     case Phase::kPending: {
-      const uint16_t own = g.source == Source::kPad ? kL1 : 0;
+      const uint16_t own = g.source == Source::kPad ? (g.kind == wheel_draw::kWeapons ? kL1 : kDpadLeft) : 0;
       if (button_down()) {
         hide |= own;
         if (now - g.pressed >= kHold) {
@@ -731,16 +719,17 @@ void Hook(void* vctx, uint8_t* pad) {
           else g.phase = Phase::kClosed;
         }
       } else {
-        // Released before the hold time: on foot pass L1 tap to GTA IV (context/pickup);
-        // in a car suppress L1 tap so you never accidentally fire a shot (double-tap & hold
-        // L1 still lets you shoot drive-by whenever you want).
+        // Released before the hold time:
+        // - On foot L1 tap: pass to GTA IV (context/pickup).
+        // - In car D-pad Left tap: skip Prev Spotify song immediately (no station switch).
         g.phase = Phase::kClosed;
         if (g.source == Source::kPad) {
           if (g.kind == wheel_draw::kWeapons) {
             g.tap_bits = kL1;
             g.tap_until = now + kTap;
-          } else {
-            g.last_car_l1_tap = now;
+          } else if (OnUserStation()) {
+            spotify_radio::NoteUserPaused(false);
+            soloist::Prev();
           }
         } else {
           KeyboardTap(n, GetPlayer(n));
@@ -750,7 +739,7 @@ void Hook(void* vctx, uint8_t* pad) {
       break;
     }
     case Phase::kOpen: {
-      const uint16_t own = g.source == Source::kPad ? kL1 : 0;
+      const uint16_t own = g.source == Source::kPad ? (g.kind == wheel_draw::kWeapons ? kL1 : kDpadLeft) : 0;
       hide |= own;
       // Still allowed? (A cutscene, a menu, death or getting in a car closes it.)
       if (now - g.checked > std::chrono::milliseconds(100)) {
@@ -797,18 +786,15 @@ void Hook(void* vctx, uint8_t* pad) {
         changed = true;
       }
       if (g.kind == wheel_draw::kRadio) {
-        // Pages: R1 (or D-pad Left/Right) while holding L1; mouse wheel on keyboard.
+        // Pages: L1/R1 while holding D-pad Left; mouse wheel on keyboard.
         int dir = g_wheel.exchange(0);
         if (pad) {
-          const bool rb = (buttons & kR1) != 0;
-          const bool dl = (buttons & kDpadLeft) != 0;
-          const bool dr = (buttons & kDpadRight) != 0;
-          if ((rb && !g.rb_prev) || (dr && !g.dpad_r_prev)) dir = 1;
-          if (dl && !g.dpad_l_prev) dir = -1;
+          const bool rb = (buttons & kR1) != 0, lb = (buttons & kL1) != 0;
+          if (rb && !g.rb_prev) dir = 1;
+          if (lb && !g.lb_prev) dir = -1;
           g.rb_prev = rb;
-          g.dpad_l_prev = dl;
-          g.dpad_r_prev = dr;
-          hide |= kL1 | kR1 | kDpadLeft | kDpadRight;
+          g.lb_prev = lb;
+          hide |= kL1 | kR1 | kDpadRight;
         }
         if (dir && Pages() > 1) {
           g.page = (g.page + dir + Pages()) % Pages();
@@ -882,7 +868,7 @@ void Install() {
     return;
   }
   set(&Hook);
-  Log("wheels: unified hold L1 (weapon wheel on foot / radio wheel in car, R1 flips pages), D-pad L/R tap = Spotify skip in car\n");
+  Log("wheels: GTA V PS4 controls — Hold L1 (on foot) = weapon wheel, Hold D-pad Left (in car) = radio wheel, Tap D-pad L/R (in car) = Spotify skip\n");
 }
 
 void SetBlocked(bool blocked) { g_blocked.store(blocked, std::memory_order_release); }

@@ -1,11 +1,11 @@
 // Weapon and radio wheels, ported from Liberty Loadout (Delusional94, Nexus
 // mod 1226; its controls and look, rebuilt for the Mac port, which cannot load
-// Windows plugins). Unified L1 controls: hold L1 (or Tab) on foot for the
-// weapon wheel, and hold L1 (or Tab) in a car for the radio wheel (R1 flips
-// radio pages; double-tap & hold L1 in a car for drive-by shooting). In a car,
-// tap D-pad Left / Right to skip Spotify tracks immediately (no hold needed,
-// radio switching stays on the L1 wheel). Aim with the right stick (or mouse)
-// and let go to pick.
+// Windows plugins), matching official GTA V PS4 controls:
+// - On foot: Hold L1 (or Tab) for the Weapon Wheel (tap L1 = GTA IV context/pickup).
+// - In a car: Hold D-pad Left (or Tab) for the Radio Wheel (L1/R1 flips pages),
+//   L1 stays 100% native drive-by aim/shoot, Square switches drive-by weapons,
+//   and quick taps of D-pad Left / Right skip Spotify songs immediately (Prev / Next).
+// Aim with the right stick (or the mouse) and let go to pick.
 //
 // wheels_game.cpp runs on the game's own thread (the runtime's pad hook) and
 // talks to the game through its script commands; wheels_ui.mm draws over the

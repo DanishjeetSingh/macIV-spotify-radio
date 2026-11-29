@@ -330,7 +330,7 @@ CGImageRef Render(const View& v, double w, double h, double scale) {
       CGContextSetFillColorWithColor(c, i == v.page ? Color(accent) : Color({1, 1, 1, 1}, 0.30));
       CGContextFillEllipseInRect(c, CGRectMake(x0 + i * step - d / 2, y - d / 2, d, d));
     }
-    const std::string hint = "R1  PAGE " + std::to_string(v.page + 1) + "/" + std::to_string(v.pages);
+    const std::string hint = "L1/R1  PAGE " + std::to_string(v.page + 1) + "/" + std::to_string(v.pages);
     TextCentred(c, hint, o.x, y - d * 2.4, Font(std::max(10.0, R * 0.034), true), Color(kDim, 0.85), text_w, 0.8);
   }
 
