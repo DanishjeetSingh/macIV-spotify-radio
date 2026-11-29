@@ -44,6 +44,8 @@ struct State {
   AudioDeviceIOProcID proc = nullptr;
   double in_rate = kRate;
   std::vector<AudioObjectID> procs;  // the tapped process (the player)
+  AudioObjectID out_dev = kAudioObjectUnknown;  // the output device the capture is clocked by
+  std::atomic<float> peak{0.f};  // loudest captured sample since last looked at
 
   // Frame t of the capture lives at ring[t % kRingFrames]; `written` is the
   // next t, `published` the same as of the last capture callback (read
@@ -101,6 +103,24 @@ OSStatus GetProp(AudioObjectID obj, AudioObjectPropertySelector sel, UInt32 size
   AudioObjectPropertyAddress a = {sel, kAudioObjectPropertyScopeGlobal,
                                   kAudioObjectPropertyElementMain};
   return AudioObjectGetPropertyData(obj, &a, 0, nullptr, &size, out);
+}
+
+// The system's default output device (speakers, AirPods...), and its UID.
+AudioObjectID DefaultOutput() {
+  AudioObjectID dev = kAudioObjectUnknown;
+  GetProp(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, sizeof dev, &dev);
+  return dev;
+}
+NSString* DeviceUID(AudioObjectID dev) {
+  CFStringRef uid = nullptr;
+  if (dev == kAudioObjectUnknown || GetProp(dev, kAudioDevicePropertyDeviceUID, sizeof uid, &uid) != noErr || !uid)
+    return nil;
+  return CFBridgingRelease(uid);
+}
+
+void NotePeak(State& s, float v) {
+  float cur = s.peak.load(std::memory_order_relaxed);
+  while (v > cur && !s.peak.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
 }
 
 // The player's audio process object (none while it is not running).
@@ -179,7 +199,11 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
     }
     s.in_rate = fmt.mSampleRate;
 
-    NSDictionary* aggDesc = @{
+    // Clocked by the output device the player plays to, as Apple's tap
+    // samples do: without one, a Bluetooth output (AirPods) captures silence.
+    s.out_dev = DefaultOutput();
+    NSString* out_uid = DeviceUID(s.out_dev);
+    NSMutableDictionary* aggDesc = [@{
       @kAudioAggregateDeviceNameKey : @"GTA IV Spotify Radio",
       @kAudioAggregateDeviceUIDKey : [[NSUUID UUID] UUIDString],
       @kAudioAggregateDeviceIsPrivateKey : @YES,
@@ -189,7 +213,11 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
         @kAudioSubTapUIDKey : desc.UUID.UUIDString,
         @kAudioSubTapDriftCompensationKey : @YES,
       } ],
-    };
+    } mutableCopy];
+    if (out_uid) {
+      aggDesc[@kAudioAggregateDeviceMainSubDeviceKey] = out_uid;
+      aggDesc[@kAudioAggregateDeviceSubDeviceListKey] = @[ @{@kAudioSubDeviceUIDKey : out_uid} ];
+    }
     err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggDesc, &s.agg);
     if (err != noErr) {
       s.agg = kAudioObjectUnknown;
@@ -210,19 +238,25 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
             const float* R =
                 in->mNumberBuffers > 1 ? static_cast<const float*>(in->mBuffers[1].mData) : L;
             if (!L) return;
+            float pk = 0.f;
             Feed(st, in->mBuffers[0].mDataByteSize / sizeof(float), [&](size_t i, float* l, float* r) {
               *l = L[i];
               *r = R[i];
+              pk = std::max(pk, std::max(std::fabs(*l), std::fabs(*r)));
             });
+            NotePeak(st, pk);
           } else {
             const AudioBuffer& b = in->mBuffers[0];
             const int ch = std::max<int>(1, b.mNumberChannels);
             const float* p = static_cast<const float*>(b.mData);
             if (!p) return;
+            float pk = 0.f;
             Feed(st, b.mDataByteSize / sizeof(float) / ch, [&](size_t i, float* l, float* r) {
               *l = p[i * ch];
               *r = p[i * ch + (ch > 1 ? 1 : 0)];
+              pk = std::max(pk, std::max(std::fabs(*l), std::fabs(*r)));
             });
+            NotePeak(st, pk);
           }
           st.published.store(st.written, std::memory_order_release);
         });
@@ -233,7 +267,8 @@ bool StartLocked(State& s) API_AVAILABLE(macos(14.2)) {
     }
     s.running = true;
     g_last_failure.clear();
-    Log("capturing the player (%.0f Hz)\n", s.in_rate);
+    Log("capturing the player (%.0f Hz, clocked by %s)\n", s.in_rate,
+        out_uid ? out_uid.UTF8String : "no output device");
     // The player starts silent (soloist.mm); now that its audio is held here
     // and muted on the speakers, it can play at full volume.
     soloist::SetVolume(100);
@@ -308,7 +343,8 @@ void FollowLoop() {
   // The player started playing since the radio came on (or you chose to
   // pause it); until then a "play" that went missing is sent again.
   bool started = true;
-  int nudges = 0, last_pid = 0, stalled = 0;
+  int nudges = 0, last_pid = 0, stalled = 0, silent = 0;
+  Clock::time_point next_level_log{};
   uint64_t seen_user = 0, last_published = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -335,12 +371,29 @@ void FollowLoop() {
           // The capture stopped delivering while the player plays (an output
           // device change can do that): two checks in a row, then rebuild.
           const uint64_t pub = s.published.load(std::memory_order_relaxed);
-          stalled = soloist::Get().status == "playing" && pub == last_published ? stalled + 1 : 0;
+          const bool player_playing = soloist::Get().status == "playing";
+          stalled = player_playing && pub == last_published ? stalled + 1 : 0;
           last_published = pub;
-          const bool stuck = stalled >= 2 && now - last_rebuild > std::chrono::seconds(10);
-          if (rate_changed || procs_changed || stuck) {
+          // Captured, but silent, while the player plays (checked once a
+          // second: the loudest sample of the last second).
+          const float peak = s.peak.exchange(0.f, std::memory_order_relaxed);
+          silent = player_playing && peak < 1e-4f ? silent + 1 : 0;
+          if (player_playing && now >= next_level_log) {
+            next_level_log = now + std::chrono::seconds(60);
+            Log("capture level: peak %.3f\n", peak);
+          }
+          // The output device changed (AirPods connected or gone): the
+          // capture is clocked by the old one.
+          const bool device_changed = DefaultOutput() != s.out_dev;
+          const bool stuck = (stalled >= 2 || silent >= 3) && now - last_rebuild > std::chrono::seconds(10);
+          if (rate_changed || procs_changed || device_changed || stuck) {
             Log("the player's audio changed (%s); capturing it again\n",
-                rate_changed ? "sample rate" : procs_changed ? "restarted" : "no audio for 2 s");
+                rate_changed     ? "sample rate"
+                : procs_changed  ? "restarted"
+                : device_changed ? "output device"
+                : stalled >= 2   ? "no audio for 2 s"
+                                 : "silent for 3 s while playing");
+            silent = 0;
             StopLocked(s);
             StartLocked(s);
             stalled = 0;
