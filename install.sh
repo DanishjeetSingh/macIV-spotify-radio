@@ -117,13 +117,14 @@ CXXFLAGS=(-std=gnu++20 -O2 -arch arm64 -mmacosx-version-min=14.0 -fPIC
 	-I"$HERE/src" -I"$KIT/include/runtime" -I"$KIT/include/deps")
 clang++ "${CXXFLAGS[@]}" -w -c "$BUILD/wmvcore.cpp" -o "$BUILD/wmvcore.o"
 clang++ "${CXXFLAGS[@]}" -w -c "$HERE/src/radio_inject.cpp" -o "$BUILD/radio_inject.o"
-for f in spotify_tap soloist spotify_web overlay; do
+clang++ "${CXXFLAGS[@]}" -Wall -Wno-unused-function -c "$HERE/src/wheels_game.cpp" -o "$BUILD/wheels_game.o"
+for f in spotify_tap soloist spotify_web overlay wheels_ui wheel_draw; do
 	clang++ "${CXXFLAGS[@]}" -Wall -Wno-unused-function -fobjc-arc -c "$HERE/src/$f.mm" -o "$BUILD/$f.o"
 done
 clang++ -dynamiclib -arch arm64 -mmacosx-version-min=14.0 \
 	-install_name @rpath/librecomp_wmvcore.dylib \
 	"$BUILD/wmvcore.o" "$BUILD/radio_inject.o" "$BUILD/spotify_tap.o" "$BUILD/soloist.o" \
-	"$BUILD/spotify_web.o" "$BUILD/overlay.o" \
+	"$BUILD/spotify_web.o" "$BUILD/overlay.o" "$BUILD/wheels_game.o" "$BUILD/wheels_ui.o" "$BUILD/wheel_draw.o" \
 	"$KIT/lib/libavformat.a" "$KIT/lib/libavcodec.a" "$KIT/lib/libavutil.a" "$KIT/lib/libswresample.a" \
 	-L"$FW" -lrecomp_runtime -lrecomp_x87 -lrecomp_image -lSDL3.0 \
 	-framework CoreFoundation -framework CoreVideo -framework CoreMedia \
@@ -159,6 +160,15 @@ if ! /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$PLIST"
 	/usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string 'GTA IV plays your Spotify on the in-game radio.'" "$PLIST"
 	echo "==> Signing the app"
 	sign_app
+fi
+
+# The weapon and radio wheels' icons, taken from your own game's textures.
+ICONS="$HOME/Library/Application Support/macIV-spotify-radio/icons"
+if python3 -c "import numpy, PIL" 2>/dev/null; then
+	echo "==> Taking the wheels' icons from the game"
+	python3 -I "$HERE/tools/extract_icons.py" "$APP/Contents/Resources/GameData" "$ICONS" || echo "(no icons: the wheels show names)"
+else
+	echo "(the wheels show names instead of icons: pip3 install numpy pillow, then run ./install.sh again)"
 fi
 
 get_soloist

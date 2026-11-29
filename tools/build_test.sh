@@ -15,6 +15,14 @@ if [ "${1:-}" = "preview" ]; then
 	echo "built $HERE/tools/overlay_preview"
 	exit 0
 fi
+if [ "${1:-}" = "wheels" ]; then
+	clang++ -std=gnu++20 -O1 -g -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wno-unused-function \
+		-I"$HERE/src" "$HERE/tools/wheel_preview.mm" "$HERE/src/wheel_draw.mm" \
+		-framework Foundation -framework ImageIO -framework CoreGraphics -framework CoreText \
+		-framework UniformTypeIdentifiers -o "$HERE/tools/wheel_preview"
+	echo "built $HERE/tools/wheel_preview"
+	exit 0
+fi
 OUT="${1:-$HERE/tools/client_test}"
 clang++ -std=gnu++20 -O1 -g -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wno-unused-function \
 	-I"$HERE/src" "$HERE/tools/client_test.mm" "$HERE/src/soloist.mm" "$HERE/src/spotify_web.mm" \

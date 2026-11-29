@@ -30,6 +30,7 @@
 #include "soloist.h"
 #include "spotify_tap.h"
 #include "spotify_web.h"
+#include "wheels.h"
 
 using spotify_radio::Log;
 using spotify_web::Item;
@@ -797,6 +798,7 @@ void SetOpen(bool open, SDL_WindowID window) {
   }
   if (!g_host) return;
   g_open.store(open);
+  wheels::SetBlocked(open);
   SuppressGamepadButtons(open);
   spotify_radio::HoldPlayback(open);
   {
@@ -1049,6 +1051,8 @@ bool g_button_ours[8] = {};
 bool SDLCALL Filter(void* /*data*/, SDL_Event* e) {
   if (g_prev_filter && !g_prev_filter(g_prev_data, e)) return false;
   const bool open = g_open.load();
+  // The weapon and radio wheels' Tab and mouse (while the panel is closed).
+  if (!open && wheels::OnEvent(e)) return false;
   switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
       if (!open) {
@@ -1222,4 +1226,5 @@ __attribute__((constructor)) static void SpotifyRadioStart() {
   if (getenv("SPOTIFY_RADIO_OFF")) return;
   spotify_radio::StartCapture();
   overlay::Install();
+  wheels::Install();
 }

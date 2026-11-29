@@ -6,3 +6,6 @@ tools/client_test
 tools/client_test.dSYM/
 tools/overlay_preview
 tools/overlay_preview.dSYM/
+tools/wheel_preview
+tools/wheel_preview.dSYM/
+tools/__pycache__/
